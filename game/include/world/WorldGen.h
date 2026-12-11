@@ -1,5 +1,6 @@
 #pragma once
 
+#include <world/WorldDefines.h>
 #include <world/ChunkData.h>
 #include <world/WorldFeature.h>
 #include <world/FeatureSnapshot.h>
@@ -13,6 +14,7 @@ namespace ScuffedMinecraft
 		WorldGen(float minHeight, float maxHeight, float surfaceScale,
 			int surfaceOctaves, float surfaceGain, float surfaceLacunarity,
 			float caveScale, int caveOctaves, float caveGain, float caveLacunarity, float caveThreshold,
+			BlockId topBlock, BlockId surfaceBlock, BlockId fillBlock,
 			std::vector<WorldFeature>&& features);
 		~WorldGen() = default;
 
@@ -24,6 +26,7 @@ namespace ScuffedMinecraft
 		FastNoise::SmartNode<FastNoise::FractalFBm> _caveNoise;
 		float _caveThreshold;
 
+		BlockId _topBlock, _surfaceBlock, _fillBlock;
 		std::vector<WorldFeature> _features;
 	};
 }

@@ -7,13 +7,18 @@
 #include <wv/Logger.h>
 #include <wv/app/App.h>
 
-extern WillowVox::App* WillowVox::CreateApp();
+extern WillowVox::IAppSetup* WillowVox::GetAppSetup();
 
 int main(int argc, char** argv)
 {
     WillowVox::Logger::Init();
 
-    auto app = WillowVox::CreateApp();
+    // Set up app
+    WillowVox::IAppSetup* appSetup = WillowVox::GetAppSetup();
+    WillowVox::App* app = new WillowVox::App(appSetup);
+    delete appSetup;
+
+    // Run app
     app->Run();
     delete app;
 

@@ -1,9 +1,10 @@
 #include <world/VoxelLighting.h>
 #include <world/ChunkManager.h>
-#include <world/BlockRegistry.h>
 #include <world/WorldCoords.h>
 #include <world/Direction.h>
 #include <wv/pch.h>
+
+using namespace WillowVox;
 
 namespace ScuffedMinecraft
 {
@@ -69,20 +70,18 @@ namespace ScuffedMinecraft
 			static constexpr bool straightDown = true;
 		};
 
-		static inline bool BlocksLight(BlockId block)
+		static inline bool BlocksLight(Registry<Block, BlockId>& registry, BlockId block)
 		{
 			if (block == AIR) return false;
 
-			const auto registry = BlockRegistry::GetInstance();
-			return !registry->GetBlock(block)->transparent;
+			return !registry.Get(block).transparent;
 		}
 
-		static inline int GetLightBlocked(BlockId block)
+		static inline int GetLightBlocked(Registry<Block, BlockId>& registry, BlockId block)
 		{
 			if (block == AIR) return 0;
 
-			const auto registry = BlockRegistry::GetInstance();
-			return registry->GetBlock(block)->lightBlocked;
+			return registry.Get(block).lightBlocked;
 		}
 
 		template <class T>
@@ -113,7 +112,7 @@ namespace ScuffedMinecraft
 		}
 
 		template <class T>
-		void PropagateLight(ChunkManager* chunkManager, std::queue<LightNode>& queue, std::vector<ChunkHolder*>& chunksTouched)
+		void PropagateLight(ChunkManager* chunkManager, Registry<Block, BlockId>& registry, std::queue<LightNode>& queue, std::vector<ChunkHolder*>& chunksTouched)
 		{
 			while (!queue.empty())
 			{
@@ -139,10 +138,10 @@ namespace ScuffedMinecraft
 					int nBlockIndex = ChunkData::Index(nPos.x, nPos.y, nPos.z);
 					BlockId nBlock = nData->GetBlock(nBlockIndex);
 
-					if (BlocksLight(nBlock)) continue;
+					if (BlocksLight(registry, nBlock)) continue;
 
 					int nLevel = T::Get(*nData, nBlockIndex);
-					int incoming = Incoming<T>(level, Direction(d)) - GetLightBlocked(nBlock);
+					int incoming = Incoming<T>(level, Direction(d)) - GetLightBlocked(registry, nBlock);
 					if (incoming > nLevel)
 					{
 						T::Set(*nData, nBlockIndex, incoming);
@@ -153,7 +152,7 @@ namespace ScuffedMinecraft
 		}
 
 		template <class T>
-		void PropagateDarkness(ChunkManager* chunkManager, std::queue<LightRemovalNode>& queue, std::vector<ChunkHolder*>& chunksTouched)
+		void PropagateDarkness(ChunkManager* chunkManager, Registry<Block, BlockId>& registry, std::queue<LightRemovalNode>& queue, std::vector<ChunkHolder*>& chunksTouched)
 		{
 			std::queue<LightNode> propagationQueue;
 			while (!queue.empty())
@@ -183,7 +182,7 @@ namespace ScuffedMinecraft
 					if (nLevel == 0) continue;
 
 					BlockId nBlock = nData->GetBlock(nBlockIndex);
-					if (!BlocksLight(nBlock) && (nLevel < level || (T::straightDown && d == NEG_Y && level == 15 && nLevel == 15)))
+					if (!BlocksLight(registry, nBlock) && (nLevel < level || (T::straightDown && d == NEG_Y && level == 15 && nLevel == 15)))
 					{
 						T::Set(*nData, nBlockIndex, 0);
 						queue.emplace(nBlockIndex, nLevel, nChunk, PropAllButOneDir(Opposite((Direction(d)))));
@@ -193,10 +192,10 @@ namespace ScuffedMinecraft
 				}
 			}
 
-			PropagateLight<T>(chunkManager, propagationQueue, chunksTouched);
+			PropagateLight<T>(chunkManager, registry, propagationQueue, chunksTouched);
 		}
 
-		std::vector<ChunkHolder*> AddLightSource(ChunkManager* chunkManager, ChunkHolder* chunkHolder, int x, int y, int z, int lightLevel)
+		std::vector<ChunkHolder*> AddLightSource(ChunkManager* chunkManager, Registry<Block, BlockId>& registry, ChunkHolder* chunkHolder, int x, int y, int z, int lightLevel)
 		{
 			std::vector<ChunkHolder*> chunksTouched;
 			chunksTouched.push_back(chunkHolder);
@@ -206,11 +205,11 @@ namespace ScuffedMinecraft
 
 			std::queue<LightNode> propagationQueue;
 			propagationQueue.emplace(index, 0, PropAllDir());
-			PropagateLight<BlockChannel>(chunkManager, propagationQueue, chunksTouched);
+			PropagateLight<BlockChannel>(chunkManager, registry, propagationQueue, chunksTouched);
 			return chunksTouched;
 		}
 
-		std::vector<ChunkHolder*> RemoveLightSource(ChunkManager* chunkManager, ChunkHolder* chunkHolder, int x, int y, int z)
+		std::vector<ChunkHolder*> RemoveLightSource(ChunkManager* chunkManager, Registry<Block, BlockId>& registry, ChunkHolder* chunkHolder, int x, int y, int z)
 		{
 			std::vector<ChunkHolder*> chunksTouched;
 			chunksTouched.push_back(chunkHolder);
@@ -221,16 +220,16 @@ namespace ScuffedMinecraft
 
 			std::queue<LightRemovalNode> propagationQueue;
 			propagationQueue.emplace(index, lightLevel, 0, PropAllDir());
-			PropagateDarkness<BlockChannel>(chunkManager, propagationQueue, chunksTouched);
+			PropagateDarkness<BlockChannel>(chunkManager, registry, propagationQueue, chunksTouched);
 			return chunksTouched;
 		}
 
-		std::vector<ChunkHolder*> AddLightBlocker(ChunkManager* chunkManager, ChunkHolder* chunkHolder, int x, int y, int z)
+		std::vector<ChunkHolder*> AddLightBlocker(ChunkManager* chunkManager, Registry<Block, BlockId>& registry, ChunkHolder* chunkHolder, int x, int y, int z)
 		{
-			return RemoveLightSource(chunkManager, chunkHolder, x, y, z);
+			return RemoveLightSource(chunkManager, registry, chunkHolder, x, y, z);
 		}
 
-		std::vector<ChunkHolder*> RemoveLightBlocker(ChunkManager* chunkManager, ChunkHolder* chunkHolder, int x, int y, int z)
+		std::vector<ChunkHolder*> RemoveLightBlocker(ChunkManager* chunkManager, Registry<Block, BlockId>& registry, ChunkHolder* chunkHolder, int x, int y, int z)
 		{
 			std::vector<ChunkHolder*> chunksTouched;
 			chunksTouched.push_back(chunkHolder);
@@ -244,11 +243,11 @@ namespace ScuffedMinecraft
 				propagationQueue.emplace(ChunkData::Index(p.x, p.y, p.z), index, PropInOneDir(Opposite(Direction(d))));
 			}
 
-			PropagateLight<BlockChannel>(chunkManager, propagationQueue, chunksTouched);
+			PropagateLight<BlockChannel>(chunkManager, registry, propagationQueue, chunksTouched);
 			return chunksTouched;
 		}
 
-		std::vector<ChunkHolder*> AddSkyLightBlocker(ChunkManager* chunkManager, ChunkHolder* chunkHolder, int x, int y, int z)
+		std::vector<ChunkHolder*> AddSkyLightBlocker(ChunkManager* chunkManager, Registry<Block, BlockId>& registry, ChunkHolder* chunkHolder, int x, int y, int z)
 		{
 			std::vector<ChunkHolder*> chunksTouched;
 			chunksTouched.push_back(chunkHolder);
@@ -259,11 +258,11 @@ namespace ScuffedMinecraft
 
 			std::queue<LightRemovalNode> propagationQueue;
 			propagationQueue.emplace(index, lightLevel, 0, PropAllDir());
-			PropagateDarkness<SkyChannel>(chunkManager, propagationQueue, chunksTouched);
+			PropagateDarkness<SkyChannel>(chunkManager, registry, propagationQueue, chunksTouched);
 			return chunksTouched;
 		}
 
-		std::vector<ChunkHolder*> RemoveSkyLightBlocker(ChunkManager* chunkManager, ChunkHolder* chunkHolder, int x, int y, int z)
+		std::vector<ChunkHolder*> RemoveSkyLightBlocker(ChunkManager* chunkManager, Registry<Block, BlockId>& registry, ChunkHolder* chunkHolder, int x, int y, int z)
 		{
 			std::vector<ChunkHolder*> chunksTouched;
 			chunksTouched.push_back(chunkHolder);
@@ -277,16 +276,14 @@ namespace ScuffedMinecraft
 				propagationQueue.emplace(ChunkData::Index(p.x, p.y, p.z), index, PropInOneDir(Opposite(Direction(d))));
 			}
 
-			PropagateLight<SkyChannel>(chunkManager, propagationQueue, chunksTouched);
+			PropagateLight<SkyChannel>(chunkManager, registry, propagationQueue, chunksTouched);
 			return chunksTouched;
 		}
 
-		std::vector<ChunkHolder*> CalculateFullLighting(ChunkManager* chunkManager, ChunkHolder* chunkHolder)
+		std::vector<ChunkHolder*> CalculateFullLighting(ChunkManager* chunkManager, Registry<Block, BlockId>& registry, ChunkHolder* chunkHolder)
 		{
 			std::vector<ChunkHolder*> chunksTouched;
 			chunksTouched.push_back(chunkHolder);
-
-			static auto* blockManager = BlockRegistry::GetInstance();
 
 			std::queue<LightNode> propagationQueue;
 			std::queue<LightNode> skyPropagationQueue;
@@ -306,10 +303,10 @@ namespace ScuffedMinecraft
 						if (id != AIR)
 						{
 							solidBlocks++;
-							Block* block = blockManager->GetBlock(id);
-							if (block->emitsLight)
+							Block& block = registry.Get(id);
+							if (block.emitsLight)
 							{
-								data->SetLightLevel(i, block->lightLevel);
+								data->SetLightLevel(i, block.lightLevel);
 								propagationQueue.emplace(i, 0, PropAllDir());
 							}
 						}
@@ -489,8 +486,8 @@ namespace ScuffedMinecraft
 				}
 			}
 
-			PropagateLight<BlockChannel>(chunkManager, propagationQueue, chunksTouched);
-			PropagateLight<SkyChannel>(chunkManager, skyPropagationQueue, chunksTouched);
+			PropagateLight<BlockChannel>(chunkManager, registry, propagationQueue, chunksTouched);
+			PropagateLight<SkyChannel>(chunkManager, registry, skyPropagationQueue, chunksTouched);
 			return chunksTouched;
 		}
 	}

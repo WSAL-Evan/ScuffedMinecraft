@@ -8,8 +8,9 @@ namespace ScuffedMinecraft
     WorldGen::WorldGen(float minHeight, float maxHeight, float surfaceScale,
         int surfaceOctaves, float surfaceGain, float surfaceLacunarity,
         float caveScale, int caveOctaves, float caveGain, float caveLacunarity, float caveThreshold,
+        BlockId topBlock, BlockId surfaceBlock, BlockId fillBlock,
         std::vector<WorldFeature>&& features)
-        : _caveThreshold(caveThreshold)
+        : _caveThreshold(caveThreshold), _topBlock(topBlock), _surfaceBlock(surfaceBlock), _fillBlock(fillBlock)
     {
         _features = std::move(features);
 
@@ -69,13 +70,13 @@ namespace ScuffedMinecraft
                         {
                             if (worldY == height)
                             {
-                                data->SetBlock(index, 3);
+                                data->SetBlock(index, _topBlock);
                                 surfaceBlocks.push_back(index);
                             }
                             else if (worldY < height - 5)
-                                data->SetBlock(index, 4);
+                                data->SetBlock(index, _fillBlock);
                             else
-                                data->SetBlock(index, 2);
+                                data->SetBlock(index, _surfaceBlock);
                         }
                     }
 

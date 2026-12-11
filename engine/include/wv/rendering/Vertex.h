@@ -10,9 +10,6 @@ namespace WillowVox
 		glm::vec3 pos;
 		glm::vec2 texCoord;
 
-		Vertex(glm::vec3 pos, glm::vec2 texCoord)
-			: pos(pos), texCoord(texCoord) {}
-
 		static std::vector<VertexAttribute> GetVertexAttributes()
 		{
 			return {

@@ -18,7 +18,7 @@ namespace ScuffedMinecraft
 		bool jobInFlight = false;
 
 		// Meshing
-		std::unique_ptr<WillowVox::Mesh> mesh;
+		std::optional<WillowVox::Mesh> mesh = std::nullopt;
 		bool meshDirty = false;
 		uint32_t dataVersion = 0;
 

@@ -6,8 +6,15 @@
 #include <world/ChunkJobInbox.h>
 #include <world/ChunkSnapshot.h>
 #include <world/FeatureSnapshot.h>
+#include <world/WorldDefines.h>
+#include <world/Block.h>
+#include <world/BlockDisplay.h>
+#include <wv/ecs/Position.h>
+#include <wv/rendering/Renderer.h>
 #include <wv/core.h>
 #include <wv/pch.h>
+#include <wv/registries/Registry.h>
+#include <wv/physics/AABB.h>
 #define GLM_ENABLE_EXPERIMENTAL
 #include <glm/gtx/hash.hpp>
 
@@ -16,7 +23,7 @@ namespace ScuffedMinecraft
 	class ChunkManager
 	{
 	public:
-		ChunkManager(WillowVox::Shader* shader, WillowVox::Camera* camera, int threads, std::shared_ptr<WorldGen> worldGen);
+		ChunkManager(WillowVox::Renderer& renderer, WillowVox::Material& material, WillowVox::Position* camera, WillowVox::Registry<Block, BlockId>& blockRegistry, WillowVox::Registry<BlockDisplay, BlockId>& blockDisplayRegistry, int threads, std::shared_ptr<WorldGen> worldGen);
 		
 		// Requires chunk ID (Main thread only)
 		ChunkHolder* GetChunkHolder(const glm::ivec3& id);
@@ -39,12 +46,15 @@ namespace ScuffedMinecraft
 		
 		// Frame stuff
 		void Update();
-		void Render();
+
+		void GatherChunkSources(const glm::mat4& view, const glm::mat4& proj, float tickPercent, WillowVox::RenderList& list);
 
 		// Helper getters (Main thread only)
 		int GetChunkHolderCount() const;
 		int GetChunkDataCount() const;
 		int GetChunkMeshCount() const;
+
+		void GetColliders(const WillowVox::AABB& region, std::vector<WillowVox::AABB>& colliders);
 
 	private:
 		bool IsInRenderDistance(const glm::ivec3& pos, const glm::ivec3& cam) const;
@@ -77,10 +87,11 @@ namespace ScuffedMinecraft
 		std::vector<glm::ivec3> _chunkEnqueueCache;
 		bool _smoothLighting = true;
 
-		WillowVox::Shader* _shader;
-		WillowVox::Renderer* _renderer;
+		WillowVox::Material& _material;
+		WillowVox::Renderer& _renderer;
+		WillowVox::GatherRenderSourceHook _hook;
 
-		WillowVox::Camera* _camera;
+		WillowVox::Position* _camera;
 		glm::ivec3 _lastCamChunk{ 10000 };
 		glm::ivec3 _currentCamChunk;
 
@@ -92,5 +103,8 @@ namespace ScuffedMinecraft
 		int _meshJobsInFlight = 0;
 		int _maxGenJobsInFlight;
 		int _maxMeshJobsInFlight;
+
+		WillowVox::Registry<Block, BlockId>& _blockRegistry;
+		WillowVox::Registry<BlockDisplay, BlockId>& _blockDisplayRegistry;
 	};
 }

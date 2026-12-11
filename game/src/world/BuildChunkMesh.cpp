@@ -1,8 +1,14 @@
 #include <world/BuildChunkMesh.h>
 
-#include <world/BlockRegistry.h>
-#include <world/ChunkVertex.h>
+#include <world/WorldDefines.h>
+#include <world/Block.h>
+#include <world/BlockDisplay.h>
+#include <world/WorldCoords.h>
 #include <world/Direction.h>
+#include <world/ChunkVertex.h>
+#include <wv/registries/Registry.h>
+
+using namespace WillowVox;
 
 namespace ScuffedMinecraft
 {
@@ -15,12 +21,12 @@ namespace ScuffedMinecraft
 		{ glm::vec3(0.0f, 0.0f, 1.0f), glm::vec3(1.0f, 0.0f, 1.0f), glm::vec3(0.0f, 1.0f, 1.0f), glm::vec3(1.0f, 1.0f, 1.0f) }
 	};
 
-	static constexpr glm::vec2 GetTexturePos(BlockDisplay* blockDisplay, Direction dir, int vertex)
+	static constexpr glm::vec2 GetTexturePos(BlockDisplay& blockDisplay, Direction dir, int vertex)
 	{
-		float minX = (dir == NEG_Y ? blockDisplay->bottomTextureMinX : (dir == POS_Y ? blockDisplay->topTextureMinX : blockDisplay->sideTextureMinX));
-		float maxX = (dir == NEG_Y ? blockDisplay->bottomTextureMaxX : (dir == POS_Y ? blockDisplay->topTextureMaxX : blockDisplay->sideTextureMaxX));
-		float minY = (dir == NEG_Y ? blockDisplay->bottomTextureMinY : (dir == POS_Y ? blockDisplay->topTextureMinY : blockDisplay->sideTextureMinY));
-		float maxY = (dir == NEG_Y ? blockDisplay->bottomTextureMaxY : (dir == POS_Y ? blockDisplay->topTextureMaxY : blockDisplay->sideTextureMaxY));
+		float minX = (dir == NEG_Y ? blockDisplay.bottomTextureMinX : (dir == POS_Y ? blockDisplay.topTextureMinX : blockDisplay.sideTextureMinX));
+		float maxX = (dir == NEG_Y ? blockDisplay.bottomTextureMaxX : (dir == POS_Y ? blockDisplay.topTextureMaxX : blockDisplay.sideTextureMaxX));
+		float minY = (dir == NEG_Y ? blockDisplay.bottomTextureMinY : (dir == POS_Y ? blockDisplay.topTextureMinY : blockDisplay.sideTextureMinY));
+		float maxY = (dir == NEG_Y ? blockDisplay.bottomTextureMaxY : (dir == POS_Y ? blockDisplay.topTextureMaxY : blockDisplay.sideTextureMaxY));
 
 		switch (vertex)
 		{
@@ -55,19 +61,15 @@ namespace ScuffedMinecraft
 		vertexCount += 4;
 	}
 
-	static inline bool CullsFace(BlockId block)
+	static inline bool CullsFace(Registry<Block, BlockId>& blockRegistry, BlockId block)
 	{
 		if (block == AIR) return false;
 
-		const auto registry = BlockRegistry::GetInstance();
-		return !registry->GetBlock(block)->transparent;
+		return !blockRegistry.Get(block).transparent;
 	}
 
-	std::unique_ptr<WillowVox::Mesh> BuildChunkMesh(const ChunkSnapshot& snapshot, bool smoothLighting)
+	Mesh BuildChunkMesh(Renderer& renderer, const ChunkSnapshot& snapshot, Registry<Block, BlockId>& blockRegistry, Registry<BlockDisplay, BlockId>& blockDisplayRegistry, bool smoothLighting)
 	{
-		static auto* blockRegistry = BlockRegistry::GetInstance();
-		static auto* renderer = WillowVox::Renderer::GetInstance();
-
 		std::vector<ChunkVertex> vertices;
 		std::vector<uint32_t> indices;
 
@@ -83,37 +85,37 @@ namespace ScuffedMinecraft
 					if (block <= AIR) // Skip if air (or invalid)
 						continue;
 
-					auto* blockDisplay = blockRegistry->GetBlockDisplay(block);
+					auto& blockDisplay = blockDisplayRegistry.Get(block);
 
-					if (blockDisplay->foliageRendering)
+					if (blockDisplay.foliageRendering)
 					{
 						int rawLight = snapshot.light[PadIndex(x, y, z)];
 						int blockLight = rawLight & 0xF;
 						int skyLight = (rawLight >> 4) & 0xF;
 						int lightData = (skyLight * 17) << 8 | (blockLight * 17);
 
-						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y,        z + 0.1464466094f), glm::vec2(blockDisplay->sideTextureMinX, blockDisplay->sideTextureMinY), lightData);
-						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y,        z + 0.8535533906f), glm::vec2(blockDisplay->sideTextureMaxX, blockDisplay->sideTextureMinY), lightData);
-						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y + 1.0f, z + 0.1464466094f), glm::vec2(blockDisplay->sideTextureMinX, blockDisplay->sideTextureMaxY), lightData);
-						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y + 1.0f, z + 0.8535533906f), glm::vec2(blockDisplay->sideTextureMaxX, blockDisplay->sideTextureMaxY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y,        z + 0.1464466094f), glm::vec2(blockDisplay.sideTextureMinX, blockDisplay.sideTextureMinY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y,        z + 0.8535533906f), glm::vec2(blockDisplay.sideTextureMaxX, blockDisplay.sideTextureMinY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y + 1.0f, z + 0.1464466094f), glm::vec2(blockDisplay.sideTextureMinX, blockDisplay.sideTextureMaxY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y + 1.0f, z + 0.8535533906f), glm::vec2(blockDisplay.sideTextureMaxX, blockDisplay.sideTextureMaxY), lightData);
 						AddIndices(indices, vertexCount);
 
-						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y, z + 0.8535533906f), glm::vec2(blockDisplay->sideTextureMinX, blockDisplay->sideTextureMinY), lightData);
-						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y, z + 0.1464466094f), glm::vec2(blockDisplay->sideTextureMaxX, blockDisplay->sideTextureMinY), lightData);
-						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y + 1.0f, z + 0.8535533906f), glm::vec2(blockDisplay->sideTextureMinX, blockDisplay->sideTextureMaxY), lightData);
-						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y + 1.0f, z + 0.1464466094f), glm::vec2(blockDisplay->sideTextureMaxX, blockDisplay->sideTextureMaxY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y, z + 0.8535533906f), glm::vec2(blockDisplay.sideTextureMinX, blockDisplay.sideTextureMinY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y, z + 0.1464466094f), glm::vec2(blockDisplay.sideTextureMaxX, blockDisplay.sideTextureMinY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y + 1.0f, z + 0.8535533906f), glm::vec2(blockDisplay.sideTextureMinX, blockDisplay.sideTextureMaxY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y + 1.0f, z + 0.1464466094f), glm::vec2(blockDisplay.sideTextureMaxX, blockDisplay.sideTextureMaxY), lightData);
 						AddIndices(indices, vertexCount);
 
-						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y, z + 0.8535533906f), glm::vec2(blockDisplay->sideTextureMinX, blockDisplay->sideTextureMinY), lightData);
-						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y, z + 0.1464466094f), glm::vec2(blockDisplay->sideTextureMaxX, blockDisplay->sideTextureMinY), lightData);
-						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y + 1.0f, z + 0.8535533906f), glm::vec2(blockDisplay->sideTextureMinX, blockDisplay->sideTextureMaxY), lightData);
-						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y + 1.0f, z + 0.1464466094f), glm::vec2(blockDisplay->sideTextureMaxX, blockDisplay->sideTextureMaxY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y, z + 0.8535533906f), glm::vec2(blockDisplay.sideTextureMinX, blockDisplay.sideTextureMinY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y, z + 0.1464466094f), glm::vec2(blockDisplay.sideTextureMaxX, blockDisplay.sideTextureMinY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y + 1.0f, z + 0.8535533906f), glm::vec2(blockDisplay.sideTextureMinX, blockDisplay.sideTextureMaxY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y + 1.0f, z + 0.1464466094f), glm::vec2(blockDisplay.sideTextureMaxX, blockDisplay.sideTextureMaxY), lightData);
 						AddIndices(indices, vertexCount);
 						
-						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y, z + 0.1464466094f), glm::vec2(blockDisplay->sideTextureMinX, blockDisplay->sideTextureMinY), lightData);
-						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y, z + 0.8535533906f), glm::vec2(blockDisplay->sideTextureMaxX, blockDisplay->sideTextureMinY), lightData);
-						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y + 1.0f, z + 0.1464466094f), glm::vec2(blockDisplay->sideTextureMinX, blockDisplay->sideTextureMaxY), lightData);
-						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y + 1.0f, z + 0.8535533906f), glm::vec2(blockDisplay->sideTextureMaxX, blockDisplay->sideTextureMaxY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y, z + 0.1464466094f), glm::vec2(blockDisplay.sideTextureMinX, blockDisplay.sideTextureMinY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y, z + 0.8535533906f), glm::vec2(blockDisplay.sideTextureMaxX, blockDisplay.sideTextureMinY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.8535533906f, y + 1.0f, z + 0.1464466094f), glm::vec2(blockDisplay.sideTextureMinX, blockDisplay.sideTextureMaxY), lightData);
+						vertices.emplace_back(glm::vec3(x + 0.1464466094f, y + 1.0f, z + 0.8535533906f), glm::vec2(blockDisplay.sideTextureMaxX, blockDisplay.sideTextureMaxY), lightData);
 						AddIndices(indices, vertexCount);
 					}
 					else
@@ -122,7 +124,7 @@ namespace ScuffedMinecraft
 						for (int d = 0; d < 6; d++)
 						{
 							glm::ivec3 n = glm::ivec3(x, y, z) + dirOffsets[d];
-							if (!CullsFace(snapshot.blocks[PadIndex(n.x, n.y, n.z)]))
+							if (!CullsFace(blockRegistry, snapshot.blocks[PadIndex(n.x, n.y, n.z)]))
 							{
 								int blockLight;
 								int skyLight;
@@ -153,7 +155,7 @@ namespace ScuffedMinecraft
 												int vxi = v % 2 + vx;
 												int vyi = v / 2 + vy;
 												int vi = vxi + (vyi * 3);
-												if (!CullsFace(snapshot.blocks[index + SmoothLightingIndexOffsets[d][vi]]))
+												if (!CullsFace(blockRegistry, snapshot.blocks[index + SmoothLightingIndexOffsets[d][vi]]))
 												{
 													airBlocks++;
 													if (vxi == 1 || vyi == 1)
@@ -194,6 +196,6 @@ namespace ScuffedMinecraft
 			}
 		}
 
-		return std::unique_ptr<WillowVox::Mesh>(renderer->CreateMesh(vertices.data(), sizeof(ChunkVertex) * vertices.size(), indices.data(), indices.size()));
+		return renderer.CreateMesh<ChunkVertex>(vertices, indices);
 	}
 }

@@ -33,6 +33,18 @@ target_compile_definitions(VulkanCppModule
   INTERFACE VULKAN_HPP_DISPATCH_LOADER_DYNAMIC=1 VULKAN_HPP_NO_STRUCT_CONSTRUCTORS=1
 )
 
+# SPIRV-Reflect
+_fetch_git_project_hash(SPIRVReflect https://github.com/KhronosGroup/SPIRV-Reflect.git 6002a58)
+target_include_directories(${PROJECT_NAME} PRIVATE ${spirvreflect_SOURCE_DIR})
+
+add_library(SPIRV_Reflect STATIC
+    ${spirvreflect_SOURCE_DIR}/spirv_reflect.cpp
+)
+target_include_directories(SPIRV_Reflect PRIVATE ${spirvreflect_SOURCE_DIR})
+target_link_libraries(SPIRV_Reflect PRIVATE Vulkan::Vulkan)
+
+target_link_libraries(${PROJECT_NAME} PUBLIC SPIRV_Reflect)
+
 # Define VULKAN_HPP_HANDLE_ERROR_OUT_OF_DATE_AS_SUCCESS to treat VK_ERROR_OUT_OF_DATE_KHR as a success code
 target_compile_definitions(${PROJECT_NAME} PRIVATE "VULKAN_HPP_HANDLE_ERROR_OUT_OF_DATE_AS_SUCCESS")
 
@@ -84,3 +96,7 @@ target_include_directories(ImGui PRIVATE ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}
 target_link_libraries(ImGui PRIVATE Vulkan::Vulkan glfw)
 
 target_link_libraries(${PROJECT_NAME} PUBLIC ImGui)
+
+# Add cgltf
+_fetch_git_project(cgltf https://github.com/jkuhlmann/cgltf.git v1.15)
+target_include_directories(${PROJECT_NAME} PRIVATE ${cgltf_SOURCE_DIR})

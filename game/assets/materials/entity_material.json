@@ -1,0 +1,9 @@
+{
+  "shader": "entity_shader",
+  "settings": {
+    "depthTest": true,
+    "depthWrite": true,
+    "cull": "back",
+    "blend": "none"
+  }
+}

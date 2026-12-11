@@ -1,28 +1,17 @@
 #pragma once
 
+#include <wv/ecs/Position.h>
+#include <wv/ecs/Rotation.h>
+#include <wv/rendering/UniformBuffer.h>
 #include <wv/pch.h>
 
 namespace WillowVox
 {
-	class Window;
-
-	class Camera
+	struct Camera
 	{
-	public:
-		glm::vec3 position;
-		glm::vec3 direction;
-		float fov;
+		float fov = 70.0f;
 
-		Camera(glm::vec3 position = glm::vec3(0.0f), glm::vec3 direction = glm::vec3(0.0f, -90.0f, 0.0f), float fov = 70.0f);
-
-		glm::vec3 Front() const;
-		glm::vec3 Right() const;
-		glm::vec3 Up() const;
-
-		glm::mat4 GetViewMatrix() const;
-		glm::mat4 GetProjMatrix() const;
-
-	private:
-		Window& _window;
+		glm::mat4 GetViewMatrix(const Position& pos, const Rotation& rot, float tickPercent) const;
+		glm::mat4 GetProjMatrix(const glm::ivec2& windowSize) const;
 	};
 }

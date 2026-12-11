@@ -2,16 +2,28 @@
 
 #include <wv/rendering/Renderer.h>
 #include <wv/rendering/Window.h>
+#include <wv/context/Context.h>
+#include <wv/scenes/SceneManager.h>
 #include <wv/pch.h>
 
 namespace WillowVox
 {
     class RenderSystem;
+    class App;
 
     struct AppConfig {
         const char* name = "WillowVox Application";
-        uint32_t width = 1280;
-        uint32_t height = 720;
+        const char* windowTitle = "";
+        uint32_t width = 960;
+        uint32_t height = 540;
+        uint8_t ticksPerSecond = 60;
+    };
+
+    class IAppSetup
+    {
+    public:
+        virtual AppConfig UseConfig() = 0; // Required
+        virtual void Setup(App& app) {} // Use for adding to the App's context
     };
 
     // This is the base application class
@@ -19,30 +31,56 @@ namespace WillowVox
     class App
     {
     public:
-        AppConfig config; // This should be set in the CreateApp implementation
+        App(IAppSetup* setup);
+        ~App();
+        
+        template <typename T>
+        T& Add(T* obj)
+        {
+            return _context->Add<T>(obj);
+        }
 
-        App() = default;
-        virtual ~App();
+        template <typename T>
+        T& Get()
+        {
+            return _context->Get<T>();
+        }
 
-        // To be used by the engine. Starts the application
+        template <typename T>
+        T* TryGet()
+        {
+            return _context->TryGet<T>();
+        }
+
+        template <typename T> // Must derive from ISceneSetup
+        void AddScene(const std::string& name)
+        {
+            _sceneManager->AddScene<T>(name);
+        }
+
+        void SetDefaultScene(const std::string& name)
+        {
+            _sceneManager->SetDefaultScene(name);
+        }
+
         void Run();
 
-    protected:
-        // Runs at the start of the project
-        virtual void Start() {}
-        // Runs every frame
-        virtual void Update(float deltaTime) {}
-        // Runs at the end of every frame for custom rendering code (only to be used for advanced reasons)
-        virtual void Render() {}
-        // Runs after rendering. Use ImGui
-        virtual void DrawUI() {}
-
-        std::unique_ptr<Renderer> _renderer;
-        std::unique_ptr<Window> _window;
-
     private:
+        AppConfig _config;
+        std::unique_ptr<SceneManager> _sceneManager;
+        std::unique_ptr<Context> _context;
+
+        double _tickLength;
+
         double _lastFrame = 0.0f;
+        int _ticksThisSecond = 0;
+        int _tps = 0;
+        int _framesThisSecond = 0;
+        int _fps = 0;
+        double _secondTimer = 0.0f;
+
+        double _lastFrameTime = 0.0f;
     };
 
-    App* CreateApp();
+    IAppSetup* GetAppSetup();
 }

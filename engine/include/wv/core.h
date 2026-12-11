@@ -3,7 +3,6 @@
 // Base
 #include <wv/Logger.h>
 #include <wv/pch.h>
-#include <wv/Util.h>
 
 // App
 #include <wv/app/App.h>

@@ -1,18 +1,19 @@
 #include <world/ChunkManager.h>
-#include <world/BlockRegistry.h>
 #include <world/VoxelLighting.h>
 #include <world/WorldCoords.h>
 #include <world/BuildChunkMesh.h>
-#include <algorithm>
+#include <wv/registries/Registry.h>
 
 using namespace WillowVox;
 
 namespace ScuffedMinecraft
 {
-	ChunkManager::ChunkManager(Shader* shader, Camera* camera, int threads, std::shared_ptr<WorldGen> worldGen)
-		: _shader(shader), _camera(camera), _numThreads(threads), _worldGen(worldGen), _jobPool(threads)
+	ChunkManager::ChunkManager(WillowVox::Renderer& renderer, WillowVox::Material& material, Position* camera, WillowVox::Registry<Block, BlockId>& blockRegistry, WillowVox::Registry<BlockDisplay, BlockId>& blockDisplayRegistry, int threads, std::shared_ptr<WorldGen> worldGen)
+		: _renderer(renderer), _material(material), _camera(camera), _blockRegistry(blockRegistry), _blockDisplayRegistry(blockDisplayRegistry), _numThreads(threads), _worldGen(worldGen), _jobPool(threads)
 	{
-		_renderer = Renderer::GetInstance();
+		_hook = renderer.AddGatherRenderSourceHook([this](const glm::mat4& view, const glm::mat4& proj, float tickPercent, RenderList& list) {
+			this->GatherChunkSources(view, proj, tickPercent, list);
+		});
 
 		_maxGenJobsInFlight = 2 * threads;
 		_maxMeshJobsInFlight = 2 * threads;
@@ -94,25 +95,25 @@ namespace ScuffedMinecraft
 		std::vector<ChunkHolder*> chunksModified;
 		if (blockId == AIR)
 		{
-			auto block = BlockRegistry::GetInstance()->GetBlock(oldBlock);
-			if (block->emitsLight)
-				chunksModified = VoxelLighting::RemoveLightSource(this, chunkHolder, localBlockPos.x, localBlockPos.y, localBlockPos.z);
+			auto& block = _blockRegistry.Get(oldBlock);
+			if (block.emitsLight)
+				chunksModified = VoxelLighting::RemoveLightSource(this, _blockRegistry, chunkHolder, localBlockPos.x, localBlockPos.y, localBlockPos.z);
 			else
-				chunksModified = VoxelLighting::RemoveLightBlocker(this, chunkHolder, localBlockPos.x, localBlockPos.y, localBlockPos.z);
+				chunksModified = VoxelLighting::RemoveLightBlocker(this, _blockRegistry, chunkHolder, localBlockPos.x, localBlockPos.y, localBlockPos.z);
 
-			auto skyChunksModified = VoxelLighting::RemoveSkyLightBlocker(this, chunkHolder, localBlockPos.x, localBlockPos.y, localBlockPos.z);
+			auto skyChunksModified = VoxelLighting::RemoveSkyLightBlocker(this, _blockRegistry, chunkHolder, localBlockPos.x, localBlockPos.y, localBlockPos.z);
 			for (auto& id : skyChunksModified)
 				chunksModified.push_back(id);
 		}
 		else
 		{
-			auto block = BlockRegistry::GetInstance()->GetBlock(blockId);
-			if (block->emitsLight)
-				chunksModified = VoxelLighting::AddLightSource(this, chunkHolder, localBlockPos.x, localBlockPos.y, localBlockPos.z, block->lightLevel);
+			auto& block = _blockRegistry.Get(blockId);
+			if (block.emitsLight)
+				chunksModified = VoxelLighting::AddLightSource(this, _blockRegistry, chunkHolder, localBlockPos.x, localBlockPos.y, localBlockPos.z, block.lightLevel);
 			else
-				chunksModified = VoxelLighting::AddLightBlocker(this, chunkHolder, localBlockPos.x, localBlockPos.y, localBlockPos.z);
+				chunksModified = VoxelLighting::AddLightBlocker(this, _blockRegistry, chunkHolder, localBlockPos.x, localBlockPos.y, localBlockPos.z);
 
-			auto skyChunksModified = VoxelLighting::AddSkyLightBlocker(this, chunkHolder, localBlockPos.x, localBlockPos.y, localBlockPos.z);
+			auto skyChunksModified = VoxelLighting::AddSkyLightBlocker(this, _blockRegistry, chunkHolder, localBlockPos.x, localBlockPos.y, localBlockPos.z);
 			for (auto& id : skyChunksModified)
 				chunksModified.push_back(id);
 		}
@@ -121,7 +122,7 @@ namespace ScuffedMinecraft
 			if (h) MarkChunkDirty(*h);
 
 		if (!chunkHolder->mesh) _numChunkMeshes++;
-		chunkHolder->mesh = std::move(BuildChunkMesh(*BuildSnapshot(chunkHolder, GetNeighboringChunks(chunkHolder->id)), _smoothLighting));
+		chunkHolder->mesh = std::move(BuildChunkMesh(_renderer, *BuildSnapshot(chunkHolder, GetNeighboringChunks(chunkHolder->id)), _blockRegistry, _blockDisplayRegistry, _smoothLighting));
 		chunkHolder->meshDirty = false;
 	}
 
@@ -154,7 +155,7 @@ namespace ScuffedMinecraft
 
 	void ChunkManager::LightChunk(ChunkHolder* holder)
 	{
-		auto chunksModified = VoxelLighting::CalculateFullLighting(this, holder);
+		auto chunksModified = VoxelLighting::CalculateFullLighting(this, _blockRegistry, holder);
 		for (auto h : chunksModified)
 		{
 			if (h)
@@ -321,16 +322,16 @@ namespace ScuffedMinecraft
 		_jobPool.Submit(priority, [id = holder->id, token = holder->token, worldGen = _worldGen, inbox = &_jobResultInbox, snapshot = BuildFeatureSnapshot(holder)] {
 			worldGen->GenerateChunkFeatures(id, snapshot.get());
 			inbox->Push(std::move(TerrainFeaturesResult(id, token, snapshot->dataVersion, std::vector<BlockId>(std::begin(snapshot->blocks), std::end(snapshot->blocks)))));
-			});
+		});
 	}
 
 	void ChunkManager::SubmitGenerateMeshJob(int priority, ChunkHolder* holder, const std::vector<ChunkHolder*> neighbors)
 	{
 		holder->jobInFlight = true;
 		_meshJobsInFlight++;
-		_jobPool.Submit(priority, [token = holder->token, snapshot = BuildSnapshot(holder, neighbors), inbox = &_jobResultInbox, smoothLighting = _smoothLighting] {
+		_jobPool.Submit(priority, [renderer = &_renderer, token = holder->token, snapshot = BuildSnapshot(holder, neighbors), blockRegistry = &_blockRegistry, blockDisplayRegistry = &_blockDisplayRegistry, inbox = &_jobResultInbox, smoothLighting = _smoothLighting] {
 			
-			std::unique_ptr<Mesh> mesh = BuildChunkMesh(*snapshot, smoothLighting);
+			Mesh mesh = BuildChunkMesh(*renderer, *snapshot, *blockRegistry, *blockDisplayRegistry, smoothLighting);
 			inbox->Push(std::move(MeshResult(snapshot->id, token, snapshot->dataVersion, std::move(mesh))));
 		});
 	}
@@ -474,15 +475,13 @@ namespace ScuffedMinecraft
 		}
 	}
 
-	void ChunkManager::Render()
+	void ChunkManager::GatherChunkSources(const glm::mat4& view, const glm::mat4& proj, float tickPercent, RenderList& list)
 	{
 		for (auto& [id, holder] : _chunks)
 		{
 			if (holder->mesh)
 			{
-				auto model = glm::translate(glm::mat4(1.0f), (glm::vec3)ChunkToBlock(id));
-				_renderer->UpdatePushConstants(*_shader, model);
-				_renderer->RenderMesh(*_shader, *holder->mesh);
+				list.Add(*holder->mesh, _material, (glm::vec3)ChunkToBlock(id));
 			}
 		}
 	}
@@ -500,5 +499,23 @@ namespace ScuffedMinecraft
 	int ChunkManager::GetChunkMeshCount() const
 	{
 		return _numChunkMeshes;
+	}
+
+	void ChunkManager::GetColliders(const AABB& region, std::vector<AABB>& colliders)
+	{
+		glm::ivec3 minBlock = WorldToBlock(region.min);
+		glm::ivec3 maxBlock = WorldToBlock(region.max);
+		for (int x = minBlock.x; x <= maxBlock.x; x++)
+		{
+			for (int y = minBlock.y; y <= maxBlock.y; y++)
+			{
+				for (int z = minBlock.z; z <= maxBlock.z; z++)
+				{
+					if (!_blockRegistry.Get(GetBlockId({ x, y, z })).solid) continue;
+
+					colliders.emplace_back(glm::vec3(x, y, z), glm::vec3(x + 1, y + 1, z + 1));
+				}
+			}
+		}
 	}
 }

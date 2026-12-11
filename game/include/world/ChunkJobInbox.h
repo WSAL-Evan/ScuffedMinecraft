@@ -25,13 +25,13 @@ namespace ScuffedMinecraft
 	};
 	struct MeshResult
 	{
-		MeshResult(const glm::ivec3& id, uint64_t token, uint32_t dataVersion, std::unique_ptr<WillowVox::Mesh> mesh)
+		MeshResult(const glm::ivec3& id, uint64_t token, uint32_t dataVersion, WillowVox::Mesh&& mesh)
 			: id(id), token(token), dataVersion(dataVersion), mesh(std::move(mesh)) {}
 
 		glm::ivec3 id;
 		uint64_t token;
 		uint32_t dataVersion;
-		std::unique_ptr<WillowVox::Mesh> mesh;
+		WillowVox::Mesh mesh;
 	};
 	using Result = std::variant<TerrainShapeResult, TerrainFeaturesResult, MeshResult>;
 

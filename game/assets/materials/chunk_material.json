@@ -1,0 +1,12 @@
+{
+  "shader": "chunk_shader",
+  "textures": { "texture": "chunk_texture" },
+  "values": { "tint": [ 1.0, 0.5, 0.25, 1.0 ] },
+  "settings": {
+    "depthTest": true,
+    "depthWrite": true,
+    "cutout":  true,
+    "cull": "back",
+    "blend": "none"
+  }
+}

@@ -1,7 +1,14 @@
 #include <wv/rendering/Renderer.h>
 
+#include <wv/ecs/Position.h>
+#include <wv/ecs/Rotation.h>
+#include <wv/ecs/EntityView.h>
+#include <wv/rendering/Camera.h>
+#include <wv/rendering/MeshRenderer.h>
+
 #define VULKAN_HPP_NO_STRUCT_CONSTRUCTORS
 #include <vulkan/vulkan.hpp>
+#include <spirv_reflect.h>
 
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
@@ -12,12 +19,7 @@
 
 #include <vk_mem_alloc.h>
 
-#define STB_IMAGE_IMPLEMENTATION
-#include <stb_image.h>
-
-#include <wv/rendering/Camera.h>
 #include <wv/Logger.h>
-#include <wv/Util.h>
 #include <map>
 
 const std::vector<const char*> validationLayers = {
@@ -32,12 +34,12 @@ constexpr bool enableValidationLayers = true;
 
 constexpr int MAX_FRAMES_IN_FLIGHT = 2;
 
+constexpr uint32_t MAX_SETS = 64;
+
 std::vector<const char*> requiredDeviceExtensions = { vk::KHRSwapchainExtensionName, vk::EXTMemoryBudgetExtensionName };
 
 namespace WillowVox
 {
-    Renderer* Renderer::s_instance = nullptr;
-
     static vk::VertexInputBindingDescription GetVertexBindingDescription()
     {
         return { .binding = 0, .stride = sizeof(Vertex), .inputRate = vk::VertexInputRate::eVertex };
@@ -50,17 +52,6 @@ namespace WillowVox
             {.location = 1, .binding = 0, .format = vk::Format::eR32G32Sfloat, .offset = offsetof(Vertex, texCoord)}
         } };
     }
-
-    struct UniformBufferObject
-    {
-        glm::mat4 view;
-        glm::mat4 proj;
-    };
-
-    struct PushConstants
-    {
-        glm::mat4 model;
-    };
 
     struct ResourceCreationContext
     {
@@ -96,6 +87,18 @@ namespace WillowVox
         std::vector<std::function<void()>> _queues[MAX_FRAMES_IN_FLIGHT];
     };
 
+    struct GatherRenderSourceHookIdFunc
+    {
+        int id;
+        GatherRenderSourceFunc func;
+    };
+
+    struct DebugUIHookIdFunc
+    {
+        int id;
+        DebugUIFunc func;
+    };
+
     struct Renderer::Impl
     {
         DeletionQueue deletionQueue;
@@ -122,9 +125,7 @@ namespace WillowVox
         std::vector<vk::Image> swapChainImages;
         std::vector<vk::ImageView> swapChainImageViews;
 
-        vk::DescriptorSetLayout descriptorSetLayout = nullptr;
         vk::DescriptorPool descriptorPool = nullptr;
-        std::vector<vk::DescriptorSet> descriptorSets;
 
         vk::CommandPool renderCommandPool = nullptr;
         std::vector<vk::CommandBuffer> renderCommandBuffers;
@@ -146,16 +147,18 @@ namespace WillowVox
         std::shared_mutex resourceMapMutex;
         std::unordered_map<std::thread::id, ResourceCreationContext> resourceCreationContexts;
 
-        // Global uniform buffer
-        std::vector<vk::Buffer> uniformBuffers;
-        std::vector<VmaAllocation> uniformBuffersMemory;
-        std::vector<void*> uniformBuffersMapped;
-
-        // Temporary global image
-        vk::Image textureImage = nullptr;
-        VmaAllocation textureImageAlloc = nullptr;
-        vk::ImageView textureImageView = nullptr;
         vk::Sampler textureSampler = nullptr;
+
+        std::vector<UniformBuffer> cameraUniformBuffers;
+        RenderList renderList;
+
+        uint32_t pipelineCount = 0;
+        uint32_t drawCount[renderStageCount];
+
+        int gatherRenderSourceHookIdCounter = 0;
+        std::vector<GatherRenderSourceHookIdFunc> gatherRenderSourceHooks;
+        int debugUIHookIdCounter = 0;
+        std::vector<DebugUIHookIdFunc> debugUIHooks;
 
         // Primary resource functions
         void InitVulkan();
@@ -169,15 +172,10 @@ namespace WillowVox
         vk::Extent2D ChooseSwapExtent(const vk::SurfaceCapabilitiesKHR& capabilities) const;
         void CreateSwapChain();
         void CreateImageViews();
-        void CreateDescriptorSetLayout();
         void CreateDescriptorPool();
-        void CreateDescriptorSets();
         void CreateCommandPool();
         void CreateDepthResources();
-        void CreateTextureImage();
-        void CreateTextureImageView();
         void CreateTextureSampler();
-        void CreateUniformBuffers();
         void CreateCommandBuffers();
         void CreateSyncObjects();
 
@@ -195,10 +193,75 @@ namespace WillowVox
         ResourceCreationContext& GetThreadResourceCreationContext();
     };
 
+    static inline vk::ShaderStageFlags ShaderStagesToVulkan(ShaderStage shaderStages)
+    {
+        vk::ShaderStageFlags flags;
+        if (HasStage(shaderStages, ShaderStage::Vertex))
+            flags |= vk::ShaderStageFlagBits::eVertex;
+        if (HasStage(shaderStages, ShaderStage::Fragment))
+            flags |= vk::ShaderStageFlagBits::eFragment;
+        return flags;
+    }
+
+    static inline vk::DescriptorType ShaderBindingTypeToVulkan(ShaderBindingType type)
+    {
+        switch (type)
+        {
+        case ShaderBindingType::UniformBuffer:
+            return vk::DescriptorType::eUniformBuffer;
+        case ShaderBindingType::Texture:
+            return vk::DescriptorType::eCombinedImageSampler;
+        }
+        throw std::runtime_error("Unknown shader binding type!");
+    }
+
+    static std::vector<vk::DescriptorSetLayoutBinding> ConvertShaderBindingsToVulkan(const std::vector<ShaderBinding>& bindings)
+    {
+        std::vector<vk::DescriptorSetLayoutBinding> vulkanBindings;
+        for (auto& b : bindings)
+        {
+            vk::DescriptorType type;
+            switch (b.type)
+            {
+            case ShaderBindingType::UniformBuffer:
+                type = vk::DescriptorType::eUniformBuffer;
+                break;
+            case ShaderBindingType::Texture:
+                type = vk::DescriptorType::eCombinedImageSampler;
+                break;
+            }
+
+            vk::ShaderStageFlags stages;
+            if (HasStage(b.stages, ShaderStage::Vertex))
+                stages |= vk::ShaderStageFlagBits::eVertex;
+            if (HasStage(b.stages, ShaderStage::Fragment))
+                stages |= vk::ShaderStageFlagBits::eFragment;
+
+            vulkanBindings.push_back({ .binding = b.index, .descriptorType = type, .descriptorCount = 1, .stageFlags = stages });
+        }
+
+        return vulkanBindings;
+    }
+
+    static inline vk::DescriptorSetLayout CreateDescriptorSetLayout(vk::Device device, const std::vector<ShaderBinding>& bindings)
+    {
+        std::vector<vk::DescriptorSetLayoutBinding> vulkanBindings;
+        for (auto& b : bindings)
+        {
+            vulkanBindings.push_back(vk::DescriptorSetLayoutBinding{
+                .binding = b.index,
+                .descriptorType = ShaderBindingTypeToVulkan(b.type),
+                .descriptorCount = 1,
+                .stageFlags = ShaderStagesToVulkan(b.stages)
+            });
+        }
+
+        vk::DescriptorSetLayoutCreateInfo layoutInfo{ .bindingCount = static_cast<uint32_t>(vulkanBindings.size()), .pBindings = vulkanBindings.data() };
+        return device.createDescriptorSetLayout(layoutInfo);
+    }
+
     Renderer::Renderer(Window* window)
     {
-        s_instance = this;
-
         LOG_INFO("Initializing renderer...");
         if (enableValidationLayers)
             LOG_INFO("Vulkan validation layers enabled");
@@ -214,15 +277,10 @@ namespace WillowVox
         _impl->CreateVmaAllocator();
         _impl->CreateSwapChain();
         _impl->CreateImageViews();
-        _impl->CreateDescriptorSetLayout();
         _impl->CreateCommandPool();
         _impl->CreateDepthResources();
-        _impl->CreateTextureImage();
-        _impl->CreateTextureImageView();
         _impl->CreateTextureSampler();
-        _impl->CreateUniformBuffers();
         _impl->CreateDescriptorPool();
-        _impl->CreateDescriptorSets();
         _impl->CreateCommandBuffers();
         _impl->CreateSyncObjects();
 
@@ -541,17 +599,6 @@ namespace WillowVox
         LOG_INFO("Created %d image views", swapChainImageViews.size());
     }
 
-    void Renderer::Impl::CreateDescriptorSetLayout()
-    {
-        std::array<vk::DescriptorSetLayoutBinding, 2> bindings{
-            {{.binding = 0, .descriptorType = vk::DescriptorType::eUniformBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eVertex },
-             {.binding = 1, .descriptorType = vk::DescriptorType::eCombinedImageSampler, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment}}
-        };
-
-        vk::DescriptorSetLayoutCreateInfo layoutInfo{ .bindingCount = static_cast<uint32_t>(bindings.size()), .pBindings = bindings.data()};
-        descriptorSetLayout = device.createDescriptorSetLayout(layoutInfo);
-    }
-
     static inline vk::Format FindSupportedFormat(vk::PhysicalDevice physicalDevice, const std::vector<vk::Format>& candidates, vk::ImageTiling tiling, vk::FormatFeatureFlags features)
     {
         for (const auto format : candidates)
@@ -745,65 +792,6 @@ namespace WillowVox
         LOG_INFO("Created depth resources");
     }
 
-    void Renderer::Impl::CreateTextureImage()
-    {
-        stbi_set_flip_vertically_on_load(true);
-
-        int texWidth, texHeight, texChannels;
-        stbi_uc* pixels = stbi_load("assets/textures/chunk_texture.png", &texWidth, &texHeight, &texChannels, STBI_rgb_alpha);
-        vk::DeviceSize imageSize = texWidth * texHeight * 4;
-
-        if (!pixels)
-            throw std::runtime_error("Failed to load texture image");
-
-        VmaAllocationInfo resultInfo;
-        auto [stagingBuffer, stagingBufferAlloc] =
-            CreateBuffer(allocator, imageSize, vk::BufferUsageFlagBits::eTransferSrc, BufferAccessType::Temporary, &resultInfo);
-
-        void* data;
-        vmaMapMemory(allocator, stagingBufferAlloc, &data);
-        memcpy(data, pixels, imageSize);
-        vmaUnmapMemory(allocator, stagingBufferAlloc);
-        vmaFlushAllocation(allocator, stagingBufferAlloc, 0, imageSize);
-
-        stbi_image_free(pixels);
-
-        std::tie(textureImage, textureImageAlloc) = CreateImage(allocator,
-            texWidth, texHeight,
-            vk::Format::eR8G8B8A8Srgb,
-            vk::ImageTiling::eOptimal,
-            vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled);
-
-        auto& creationContext = GetThreadResourceCreationContext();
-        BeginSingleTimeCommands(device, creationContext);
-        TransitionImageLayout(creationContext.commandBuffer, textureImage, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal);
-
-        vk::BufferImageCopy region{
-            .bufferOffset = 0,
-            .bufferRowLength = 0,
-            .bufferImageHeight = 0,
-            .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1 },
-            .imageOffset = { 0, 0, 0 },
-            .imageExtent = { static_cast<uint32_t>(texWidth), static_cast<uint32_t>(texHeight), 1 }
-        };
-
-        creationContext.commandBuffer.copyBufferToImage(stagingBuffer, textureImage, vk::ImageLayout::eTransferDstOptimal, region);
-
-        TransitionImageLayout(creationContext.commandBuffer, textureImage, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal);
-        EndSingleTimeCommands(device, creationContext, queue, queueMutex);
-
-        vmaDestroyBuffer(allocator, stagingBuffer, stagingBufferAlloc);
-
-        LOG_INFO("Created texture image");
-    }
-
-    void Renderer::Impl::CreateTextureImageView()
-    {
-        textureImageView = CreateImageView(device, textureImage, vk::Format::eR8G8B8A8Srgb, vk::ImageAspectFlagBits::eColor);
-
-        LOG_INFO("Created texture image view");
-    }
-
     void Renderer::Impl::CreateTextureSampler()
     {
         vk::PhysicalDeviceProperties properties = physicalDevice.getProperties();
@@ -837,32 +825,15 @@ namespace WillowVox
         EndSingleTimeCommands(device, context, queue, queueMutex);
     }
 
-    void Renderer::Impl::CreateUniformBuffers()
-    {
-        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-        {
-            vk::DeviceSize bufferSize = sizeof(UniformBufferObject);
-
-            VmaAllocationInfo allocInfo;
-            auto [buffer, bufferMem] = CreateBuffer(allocator,
-                bufferSize, vk::BufferUsageFlagBits::eUniformBuffer, BufferAccessType::CpuAccessible, &allocInfo);
-            uniformBuffers.push_back(buffer);
-            uniformBuffersMemory.push_back(bufferMem);
-            uniformBuffersMapped.emplace_back(allocInfo.pMappedData);
-        }
-
-        LOG_INFO("Created uniform buffers");
-    }
-
     void Renderer::Impl::CreateDescriptorPool()
     {
         std::array<vk::DescriptorPoolSize, 2> poolSize{
-            {{.type = vk::DescriptorType::eUniformBuffer, .descriptorCount = MAX_FRAMES_IN_FLIGHT},
-             {.type = vk::DescriptorType::eCombinedImageSampler, .descriptorCount = MAX_FRAMES_IN_FLIGHT}}
+            {{.type = vk::DescriptorType::eUniformBuffer, .descriptorCount = MAX_SETS},
+            {.type = vk::DescriptorType::eCombinedImageSampler, .descriptorCount = MAX_SETS}}
         };
         vk::DescriptorPoolCreateInfo poolInfo{
             .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
-            .maxSets = MAX_FRAMES_IN_FLIGHT,
+            .maxSets = MAX_SETS,
             .poolSizeCount = static_cast<uint32_t>(poolSize.size()),
             .pPoolSizes = poolSize.data()
         };
@@ -870,45 +841,6 @@ namespace WillowVox
         descriptorPool = device.createDescriptorPool(poolInfo);
 
         LOG_INFO("Created descriptor pool");
-    }
-
-    void Renderer::Impl::CreateDescriptorSets()
-    {
-        std::vector<vk::DescriptorSetLayout> layouts(MAX_FRAMES_IN_FLIGHT, descriptorSetLayout);
-        vk::DescriptorSetAllocateInfo allocInfo{
-            .descriptorPool = descriptorPool,
-            .descriptorSetCount = static_cast<uint32_t>(layouts.size()),
-            .pSetLayouts = layouts.data()
-        };
-
-        descriptorSets = device.allocateDescriptorSets(allocInfo);
-        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-        {
-            vk::DescriptorBufferInfo bufferInfo{ .buffer = uniformBuffers[i], .offset = 0, .range = sizeof(UniformBufferObject) };
-            vk::DescriptorImageInfo imageInfo{ .sampler = textureSampler, .imageView = textureImageView, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal };
-
-            std::array<vk::WriteDescriptorSet, 2> descriptorWrite{
-                {{
-                    .dstSet = descriptorSets[i],
-                    .dstBinding = 0,
-                    .dstArrayElement = 0,
-                    .descriptorCount = 1,
-                    .descriptorType = vk::DescriptorType::eUniformBuffer,
-                    .pBufferInfo = &bufferInfo},
-                {
-                    .dstSet = descriptorSets[i],
-                    .dstBinding = 1,
-                    .dstArrayElement = 0,
-                    .descriptorCount = 1,
-                    .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-                    .pImageInfo = &imageInfo
-                }}
-            };
-
-            device.updateDescriptorSets(descriptorWrite, {});
-        }
-
-        LOG_INFO("Created descriptor sets");
     }
 
     void Renderer::Impl::CreateCommandBuffers()
@@ -1125,7 +1057,7 @@ namespace WillowVox
         return true;
     }
 
-    void Renderer::BeginUI()
+    void Renderer::BeginDebugUI()
     {
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplGlfw_NewFrame();
@@ -1134,7 +1066,6 @@ namespace WillowVox
 
     void Renderer::EndRendering()
     {
-        ImGui::Render();
         ImDrawData* drawData = ImGui::GetDrawData();
 
         {
@@ -1178,27 +1109,139 @@ namespace WillowVox
             assert(result == vk::Result::eSuccess);
     }
 
-    void Renderer::UpdateUniformBuffer(const Camera& camera)
+    struct CameraUniformBuffer
     {
-        UniformBufferObject ubo{};
-        ubo.view = camera.GetViewMatrix();
-        ubo.proj = camera.GetProjMatrix();
-        ubo.proj[1][1] *= -1;
+        glm::mat4 view;
+        glm::mat4 proj;
+    };
 
-        memcpy(_impl->uniformBuffersMapped[_impl->frameIndex.load()], &ubo, sizeof(ubo));
-        vmaFlushAllocation(_impl->allocator, _impl->uniformBuffersMemory[_impl->frameIndex.load()], 0, sizeof(ubo));
+    void Renderer::Render(EntityManager& entities, float tickPercent)
+    {
+        for (int i = 0; i < renderStageCount; i++)
+            _impl->drawCount[i] = 0;
+
+        bool frameStarted = BeginRendering();
+        if (!frameStarted) return;
+
+        // Render from all cameras
+        int cameraI = 0;
+        for (auto [camEnt, pos, rot, cam] : entities.View<Position, Rotation, Camera>())
+        {
+            _impl->renderList.StartFrame(tickPercent);
+
+            // Create camera uniform buffer values
+            CameraUniformBuffer camUB{
+                .view = cam.GetViewMatrix(pos, rot, tickPercent),
+                .proj = cam.GetProjMatrix(_impl->window->GetSize())
+            };
+
+            // Update correct uniform buffer
+            if (cameraI >= _impl->cameraUniformBuffers.size())
+                _impl->cameraUniformBuffers.push_back(std::move(CreateUniformBuffer<CameraUniformBuffer>(ShaderStage::Vertex)));
+            UniformBuffer& ub = _impl->cameraUniformBuffers[cameraI];
+            UpdateUniformBuffer<CameraUniformBuffer>(ub, camUB);
+
+            // Gather all mesh renderers
+            for (auto [meshEnt, pos, rot, meshRenderer] : entities.View<Position, Rotation, MeshRenderer>())
+                _impl->renderList.Add(meshRenderer, pos, rot);
+
+            for (auto& hook : _impl->gatherRenderSourceHooks)
+            {
+                hook.func(camUB.view, camUB.proj, tickPercent, _impl->renderList);
+            }
+
+            // Bind camera uniform buffer and draw
+            for (RenderStage stage : renderStages)
+            {
+                for (auto& entry : _impl->renderList.GetList(stage))
+                {
+                    const Shader& shader = *entry.material.GetShader();
+
+                    BindUniformBuffer(shader, ub, 0);
+                    if (!entry.values.empty())
+                        SetPushConstants(shader, entry.values.data(), entry.values.size());
+                    RenderMesh(entry.material, entry.mesh);
+                    _impl->drawCount[(int)stage]++;
+                }
+            }
+
+            cameraI++;
+        }
+
+        // Draw Debug UI
+        BeginDebugUI();
+        
+        for (auto& hook : _impl->debugUIHooks)
+            hook.func(tickPercent);
+
+        ImGui::Render();
+        EndRendering();
     }
 
-    void Renderer::UpdatePushConstants(const Shader& shader, const glm::mat4& model)
+    void Renderer::BindUniformBuffer(const Shader& shader, const UniformBuffer& buffer, uint32_t set)
     {
-        PushConstants pushConstants{ .model = model };
+        uint32_t frame = _impl->frameIndex.load();
+        vk::DescriptorSet descriptorSet = *static_cast<vk::DescriptorSet*>(buffer.GetDescriptorSet(frame));
+
+        _impl->renderCommandBuffers[frame].bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *static_cast<vk::PipelineLayout*>(shader.GetPipelineLayout()), set, descriptorSet, nullptr);
+    }
+
+    void Renderer::BindTexture(const Shader& shader, const Texture& texture, uint32_t set)
+    {
+        vk::DescriptorSet descriptorSet = *static_cast<vk::DescriptorSet*>(texture.GetDescriptorSet());
+
+        _impl->renderCommandBuffers[_impl->frameIndex.load()].bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *static_cast<vk::PipelineLayout*>(shader.GetPipelineLayout()), set, descriptorSet, nullptr);
+    }
+
+    void Renderer::UpdateUniformBuffer(UniformBuffer& buffer, const void* data, uint32_t size)
+    {
+        assert(size <= buffer.GetSize());
+
+        uint32_t frame = _impl->frameIndex.load();
+        memcpy(buffer.GetMappedData(frame), data, size);
+        vmaFlushAllocation(_impl->allocator, *static_cast<VmaAllocation*>(buffer.GetAllocation(frame)), 0, size);
+    }
+
+    void Renderer::SetPushConstants(const Shader& shader, const void* data, uint32_t size)
+    {
+        const ShaderPushConstants& pushConstants = shader.GetPushConstants();
+        assert(size == pushConstants.size);
+
         _impl->renderCommandBuffers[_impl->frameIndex.load()].pushConstants(
             *static_cast<vk::PipelineLayout*>(shader.GetPipelineLayout()),
-            vk::ShaderStageFlagBits::eVertex,
+            ShaderStagesToVulkan(pushConstants.stages),
             0,
-            sizeof(PushConstants),
-            &pushConstants
+            size,
+            data
         );
+    }
+
+    GatherRenderSourceHook Renderer::AddGatherRenderSourceHook(GatherRenderSourceFunc func)
+    {
+        int id = _impl->gatherRenderSourceHookIdCounter++;
+        _impl->gatherRenderSourceHooks.emplace_back(id, std::move(func));
+        return GatherRenderSourceHook(id, this);
+    }
+
+    DebugUIHook Renderer::AddDebugUIHook(DebugUIFunc func)
+    {
+        int id = _impl->debugUIHookIdCounter++;
+        _impl->debugUIHooks.emplace_back(id, std::move(func));
+        return DebugUIHook(id, this);
+    }
+
+    void Renderer::RemoveGatherRenderSourceHook(GatherRenderSourceHook& hook)
+    {
+        std::erase_if(_impl->gatherRenderSourceHooks, [id = hook._id](GatherRenderSourceHookIdFunc& h) {
+            return h.id == id;
+        });
+    }
+
+    void Renderer::RemoveDebugUIHook(DebugUIHook& hook)
+    {
+        std::erase_if(_impl->debugUIHooks, [id = hook._id](DebugUIHookIdFunc& h) {
+            return h.id == id;
+        });
     }
 
     void Renderer::SetClearColor(const glm::vec4& color)
@@ -1277,6 +1320,9 @@ namespace WillowVox
             _impl->device.waitIdle();
         }
 
+        // Delete uniform buffers
+        _impl->cameraUniformBuffers.clear();
+
         ImGui_ImplVulkan_Shutdown();
         ImGui_ImplGlfw_Shutdown();
         ImGui::DestroyContext();
@@ -1305,11 +1351,6 @@ namespace WillowVox
         for (auto fence : _impl->drawFences)
             _impl->device.destroyFence(fence);
 
-        for (int i = 0; i < _impl->uniformBuffers.size(); i++)
-        {
-            vmaDestroyBuffer(_impl->allocator, _impl->uniformBuffers[i], _impl->uniformBuffersMemory[i]);
-        }
-
         if (_impl->depthImageView)
             _impl->device.destroyImageView(_impl->depthImageView);
         if (_impl->depthImage)
@@ -1317,18 +1358,12 @@ namespace WillowVox
 
         if (_impl->textureSampler)
             _impl->device.destroySampler(_impl->textureSampler);
-        if (_impl->textureImageView)
-            _impl->device.destroyImageView(_impl->textureImageView);
-        if (_impl->textureImage)
-            vmaDestroyImage(_impl->allocator, _impl->textureImage, _impl->textureImageAlloc);
 
         if (_impl->renderCommandPool)
             _impl->device.destroyCommandPool(_impl->renderCommandPool);
 
         if (_impl->descriptorPool)
             _impl->device.destroyDescriptorPool(_impl->descriptorPool);
-        if (_impl->descriptorSetLayout)
-            _impl->device.destroyDescriptorSetLayout(_impl->descriptorSetLayout);
 
         for (auto imageView : _impl->swapChainImageViews) 
             _impl->device.destroyImageView(imageView);
@@ -1465,27 +1500,262 @@ namespace WillowVox
         return vulkanAttributes;
     }
 
-    Shader* Renderer::CreateShader(const std::string& shaderPath, uint32_t vertexSize, const std::vector<VertexAttribute>& attributes)
+    UniformBuffer Renderer::CreateUniformBuffer(uint32_t size, ShaderStage stages)
     {
-        // Create shader module
-        auto shaderCode = ReadFile(shaderPath);
+        std::vector<vk::Buffer> buffers;
+        std::vector<VmaAllocation> allocations;
+        std::vector<void*> mappedData;
 
+        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+        {
+            VmaAllocationInfo allocInfo;
+            auto [buffer, allocation] = CreateBuffer(_impl->allocator, size,
+                vk::BufferUsageFlagBits::eUniformBuffer, BufferAccessType::CpuAccessible, &allocInfo);
+            buffers.push_back(buffer);
+            allocations.push_back(allocation);
+            mappedData.push_back(allocInfo.pMappedData);
+        }
+
+        vk::DescriptorSetLayout setLayout = CreateDescriptorSetLayout(_impl->device, std::vector<ShaderBinding>{
+            {.index = 0, .type = ShaderBindingType::UniformBuffer, .stages = stages}
+            });
+
+        std::vector<vk::DescriptorSetLayout> layouts(MAX_FRAMES_IN_FLIGHT, setLayout);
+        vk::DescriptorSetAllocateInfo setAllocInfo{
+            .descriptorPool = _impl->descriptorPool,
+            .descriptorSetCount = static_cast<uint32_t>(layouts.size()),
+            .pSetLayouts = layouts.data()
+        };
+        std::vector<vk::DescriptorSet> sets = _impl->device.allocateDescriptorSets(setAllocInfo);
+
+        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+        {
+            vk::DescriptorBufferInfo bufferInfo{ .buffer = buffers[i], .offset = 0, .range = size };
+            vk::WriteDescriptorSet write{
+                .dstSet = sets[i],
+                .dstBinding = 0,
+                .dstArrayElement = 0,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eUniformBuffer,
+                .pBufferInfo = &bufferInfo
+            };
+            _impl->device.updateDescriptorSets(write, {});
+        }
+
+        LOG_INFO("Created uniform buffer (%u bytes)", size);
+        return UniformBuffer(this, &_impl->device, &_impl->allocator, &_impl->descriptorPool, size, &buffers, &allocations, mappedData, &setLayout, &sets);
+    }
+
+    static ShaderBindingType GetShaderBindingType(SpvReflectDescriptorType type)
+    {
+        switch (type)
+        {
+        case SpvReflectDescriptorType::SPV_REFLECT_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+            return ShaderBindingType::UniformBuffer;
+        case SpvReflectDescriptorType::SPV_REFLECT_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+            return ShaderBindingType::Texture;
+        }
+
+        LOG_ERROR("Descriptor type %d not supported!", (int)type);
+        throw std::runtime_error("Descriptor type not supported!");
+    }
+
+    Shader Renderer::CreateShader(std::span<const uint32_t> spirv)
+    {
+        // Check if shader code is valid SPIR-V
+        if (spirv.size() < 5 || spirv[0] != 0x07230203)
+        {
+            LOG_ERROR("Not valid SPIR-V!");
+            throw std::runtime_error("Not valid SPIR-V!");
+        }
+
+
+        // Generate reflection data
+        spv_reflect::ShaderModule spvModule(spirv.size_bytes(), spirv.data());
+        if (spvModule.GetResult() != SPV_REFLECT_RESULT_SUCCESS)
+        {
+            LOG_ERROR("Could not read SPIR-V!");
+            throw std::runtime_error("Could not read SPIR-V!");
+        }
+
+        // Enumerate shader's descriptor bindings
+        uint32_t descriptorCount = 0;
+        spvModule.EnumerateDescriptorBindings(&descriptorCount, nullptr);
+        std::vector<SpvReflectDescriptorBinding*> spvBindings(descriptorCount);
+        spvModule.EnumerateDescriptorBindings(&descriptorCount, spvBindings.data());
+
+        std::vector<ShaderBinding> bindings;
+        MaterialLayout materialLayout;
+        for (const auto* b : spvBindings)
+        {
+            ShaderBindingType type = GetShaderBindingType(b->descriptor_type);
+            bindings.push_back(ShaderBinding{
+                .set = b->set,
+                .index = b->binding,
+                .type = type,
+                .stages = ShaderStage{}
+            });
+
+            if (b->set != 1)
+                continue;
+
+            if (type == ShaderBindingType::Texture)
+                materialLayout.textures.push_back(TextureBinding{ .name = std::string(b->name), .binding = b->binding });
+            else
+            {
+                MatValueBindings values{ .binding = b->binding, .size = b->block.padded_size };
+                for (uint32_t i = 0; i < b->block.member_count; i++)
+                {
+                    const SpvReflectBlockVariable& member = b->block.members[i];
+                    values.members.push_back(LayoutValue{ .name = member.name, .offset = member.offset, .size = member.size });
+                }
+                materialLayout.values = std::move(values);
+            }
+        }
+        
+        for (const auto& t : materialLayout.textures)
+            LOG_INFO("Set 1 texture %s at binding %u", t.name.c_str(), t.binding);
+        if (materialLayout.values.size > 0)
+            for (const auto& m : materialLayout.values.members)
+                LOG_INFO("Set 1 value %s at binding %u: offset %u, %u bytes", m.name.c_str(), materialLayout.values.binding, m.offset, m.size);
+
+        // Enumerate push constants blocks
+        uint32_t pushConstantBlockCount = 0;
+        spvModule.EnumeratePushConstantBlocks(&pushConstantBlockCount, nullptr);
+        std::vector<SpvReflectBlockVariable*> spvPushConstantBlocks(pushConstantBlockCount);
+        spvModule.EnumeratePushConstantBlocks(&pushConstantBlockCount, spvPushConstantBlocks.data());
+
+        ShaderPushConstants pushConstants;
+        for (const auto* b : spvPushConstantBlocks)
+        {
+            for (uint32_t i = 0; i < b->member_count; i++)
+            {
+                const SpvReflectBlockVariable& member = b->members[i];
+                pushConstants.members.push_back(LayoutValue{ .name = member.name, .offset = member.offset, .size = member.size });
+            }
+        }
+
+        for (const auto& m : pushConstants.members)
+            LOG_INFO("Push constants member %s: offset %u, %u bytes", m.name.c_str(), m.offset, m.size);
+
+        // Loop through the entry points to get their bindings and push constants
+        struct EntryPoint { const char* name; ShaderStage stage; };
+        for (EntryPoint entry : { EntryPoint{ "vertMain", ShaderStage::Vertex },
+                                  EntryPoint{ "fragMain", ShaderStage::Fragment } })
+        {
+            // Get the bindings this entry point uses
+            uint32_t count = 0;
+            if (spvModule.EnumerateEntryPointDescriptorBindings(entry.name, &count, nullptr) != SPV_REFLECT_RESULT_SUCCESS)
+            {
+                LOG_ERROR("Shader has no %s!", entry.name);
+                throw std::runtime_error(std::string("Shader has no ") + entry.name + "!");
+            }
+
+            std::vector<SpvReflectDescriptorBinding*> used(count);
+            spvModule.EnumerateEntryPointDescriptorBindings(entry.name, &count, used.data());
+
+            for (const auto* u : used)
+            {
+                for (auto& b : bindings)
+                {
+                    if (b.set == u->set && b.index == u->binding)
+                        b.stages = b.stages | entry.stage;
+                }
+            }
+
+            // Get the push constants this entry point uses
+            count = 0;
+            spvModule.EnumerateEntryPointPushConstantBlocks(entry.name, &count, nullptr);
+            std::vector<SpvReflectBlockVariable*> blocks(count);
+            spvModule.EnumerateEntryPointPushConstantBlocks(entry.name, &count, blocks.data());
+
+            for (const auto* block : blocks)
+            {
+                pushConstants.size = std::max(pushConstants.size, block->size);
+                pushConstants.stages = pushConstants.stages | entry.stage;
+            }
+        }
+
+        // Get the vertex stage's inputs
+        uint32_t inputCount = 0;
+        spvModule.EnumerateEntryPointInputVariables("vertMain", &inputCount, nullptr);
+        std::vector<SpvReflectInterfaceVariable*> spvInputs(inputCount);
+        spvModule.EnumerateEntryPointInputVariables("vertMain", &inputCount, spvInputs.data());
+
+        std::vector<ShaderInput> inputs;
+        for (const auto* input : spvInputs)
+        {
+            if (input->decoration_flags & SPV_REFLECT_DECORATION_BUILT_IN)
+                continue; // Not mesh data
+
+            ShaderInputType type = ShaderInputType::UInt;
+            if (input->type_description->type_flags & SPV_REFLECT_TYPE_FLAG_FLOAT)
+                type = ShaderInputType::Float;
+            else if (input->numeric.scalar.signedness)
+                type = ShaderInputType::SInt;
+
+            inputs.push_back(ShaderInput{ .location = input->location, .type = type });
+        }
+
+        uint32_t maxPushConstantsSize = _impl->physicalDevice.getProperties().limits.maxPushConstantsSize;
+        if (pushConstants.size % 4 != 0 || pushConstants.size > maxPushConstantsSize)
+            throw std::runtime_error("Invalid push constant size!");
+
+        // Create shader module
         vk::ShaderModuleCreateInfo createInfo{
-            .codeSize = shaderCode.size() * sizeof(char),
-            .pCode = reinterpret_cast<const uint32_t*>(shaderCode.data())
+            .codeSize = spirv.size_bytes(),
+            .pCode = spirv.data()
         };
 
         vk::ShaderModule shaderModule = _impl->device.createShaderModule(createInfo);
 
+        vk::PushConstantRange pushConstantRange{
+            .stageFlags = ShaderStagesToVulkan(pushConstants.stages),
+            .offset = 0,
+            .size = pushConstants.size
+        };
+
+        // Create pipeline layout
+        uint32_t setCount = 0;
+        for (const auto& b : bindings)
+            if (b.set + 1u > setCount) setCount = b.set + 1u;
+
+        std::vector<vk::DescriptorSetLayout> setLayouts;
+        for (uint32_t set = 0; set < setCount; set++)
+        {
+            std::vector<ShaderBinding> setBindings;
+            for (const auto& b : bindings)
+                if (b.set == set) setBindings.push_back(b);
+            setLayouts.push_back(CreateDescriptorSetLayout(_impl->device, setBindings));
+        }
+
+        vk::PipelineLayoutCreateInfo pipelineLayoutInfo{
+            .setLayoutCount = static_cast<uint32_t>(setLayouts.size()),
+            .pSetLayouts = setLayouts.data(),
+            .pushConstantRangeCount = pushConstants.size == 0 ? 0u : 1u,
+            .pPushConstantRanges = &pushConstantRange };
+        vk::PipelineLayout pipelineLayout = _impl->device.createPipelineLayout(pipelineLayoutInfo);
+
+        LOG_INFO("Created shader (%zu sets)", setLayouts.size());
+
+        return Shader(this, &_impl->device, &setLayouts, &pipelineLayout, &shaderModule, inputs, pushConstants, materialLayout);
+    }
+
+    void Renderer::CreatePipeline(const MaterialSettings& settings, const VertexLayout& vertexLayout, const void* pipelineLayout, const void* shaderModule, void* outPipeline)
+    {
+        // Create pipeline
+        vk::Format depthFormat = FindDepthFormat(_impl->physicalDevice);
+
         // Define shader stages
+        vk::ShaderModule module = *static_cast<const vk::ShaderModule*>(shaderModule);
         vk::PipelineShaderStageCreateInfo vertShaderStageInfo{
             .stage = vk::ShaderStageFlagBits::eVertex,
-            .module = shaderModule,
+            .module = module,
             .pName = "vertMain"
         };
         vk::PipelineShaderStageCreateInfo fragShaderStageInfo{
             .stage = vk::ShaderStageFlagBits::eFragment,
-            .module = shaderModule,
+            .module = module,
             .pName = "fragMain"
         };
         vk::PipelineShaderStageCreateInfo shaderStages[] = { vertShaderStageInfo, fragShaderStageInfo };
@@ -1493,10 +1763,10 @@ namespace WillowVox
         // Define vertex info
         vk::VertexInputBindingDescription bindingDescription = {
             .binding = 0,
-            .stride = vertexSize,
+            .stride = vertexLayout.stride,
             .inputRate = vk::VertexInputRate::eVertex
         };
-        auto vertexAttributes = ConvertVertexAttributesToVulkan(attributes);
+        auto vertexAttributes = ConvertVertexAttributesToVulkan(vertexLayout.attributes);
         vk::PipelineVertexInputStateCreateInfo vertexInputInfo{
             .vertexBindingDescriptionCount = 1,
             .pVertexBindingDescriptions = &bindingDescription,
@@ -1504,19 +1774,15 @@ namespace WillowVox
             .pVertexAttributeDescriptions = vertexAttributes.data()
         };
 
-        // Common defines for all shaders
         vk::PipelineInputAssemblyStateCreateInfo inputAssembly{ .topology = vk::PrimitiveTopology::eTriangleList };
 
-        std::vector<vk::DynamicState> dynamicStates = { vk::DynamicState::eViewport, vk::DynamicState::eScissor };
-        vk::PipelineDynamicStateCreateInfo dynamicState{ .dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()), .pDynamicStates = dynamicStates.data() };
-
         vk::PipelineViewportStateCreateInfo viewportState{ .viewportCount = 1, .scissorCount = 1 };
-
+            
         vk::PipelineRasterizationStateCreateInfo rasterizer{
             .depthClampEnable = vk::False,
             .rasterizerDiscardEnable = vk::False,
             .polygonMode = vk::PolygonMode::eFill,
-            .cullMode = vk::CullModeFlagBits::eBack,
+            .cullMode = settings.cull == CullMode::Back ? vk::CullModeFlagBits::eBack : vk::CullModeFlagBits::eNone,
             .frontFace = vk::FrontFace::eClockwise,
             .depthBiasEnable = vk::False,
             .lineWidth = 1.0f
@@ -1527,8 +1793,40 @@ namespace WillowVox
             .sampleShadingEnable = vk::False
         };
 
+        bool blendEnabled = settings.blend == BlendMode::None ? false : true;
+        vk::BlendFactor srcColorBlend;
+        vk::BlendFactor dstColorBlend;
+        vk::BlendOp blendOp;
+        switch (settings.blend)
+        {
+        case BlendMode::Invert:
+            srcColorBlend = vk::BlendFactor::eOneMinusDstColor;
+            dstColorBlend = vk::BlendFactor::eZero;
+            blendOp = vk::BlendOp::eAdd;
+            break;
+        default:
+            srcColorBlend = vk::BlendFactor::eSrcAlpha;
+            dstColorBlend = vk::BlendFactor::eOneMinusSrcAlpha;
+            blendOp = vk::BlendOp::eAdd;
+            break;
+        }
+
+        vk::PipelineDepthStencilStateCreateInfo depthStencil{
+            .depthTestEnable = settings.depthTest ? vk::True : vk::False,
+            .depthWriteEnable = settings.depthWrite ? vk::True : vk::False,
+            .depthCompareOp = vk::CompareOp::eLess,
+            .depthBoundsTestEnable = vk::False,
+            .stencilTestEnable = vk::False
+        };
+
         vk::PipelineColorBlendAttachmentState colorBlendAttachment{
-            .blendEnable = vk::False,
+            .blendEnable = blendEnabled ? vk::True : vk::False,
+            .srcColorBlendFactor = srcColorBlend,
+            .dstColorBlendFactor = dstColorBlend,
+            .colorBlendOp = blendOp,
+            .srcAlphaBlendFactor = vk::BlendFactor::eOne,
+            .dstAlphaBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
+            .alphaBlendOp = vk::BlendOp::eAdd,
             .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA
         };
 
@@ -1539,26 +1837,8 @@ namespace WillowVox
             .pAttachments = &colorBlendAttachment
         };
 
-        vk::PipelineDepthStencilStateCreateInfo depthStencil{
-            .depthTestEnable = vk::True,
-            .depthWriteEnable = vk::True,
-            .depthCompareOp = vk::CompareOp::eLess,
-            .depthBoundsTestEnable = vk::False,
-            .stencilTestEnable = vk::False
-        };
-
-        vk::PushConstantRange pushConstantRange{
-            .stageFlags = vk::ShaderStageFlagBits::eVertex,
-            .offset = 0,
-            .size = sizeof(PushConstants)
-        };
-
-        // Create pipeline layout
-        vk::PipelineLayoutCreateInfo pipelineLayoutInfo{ .setLayoutCount = 1, .pSetLayouts = &_impl->descriptorSetLayout, .pushConstantRangeCount = 1, .pPushConstantRanges = &pushConstantRange };
-        vk::PipelineLayout pipelineLayout = _impl->device.createPipelineLayout(pipelineLayoutInfo);
-
-        // Create pipeline
-        vk::Format depthFormat = FindDepthFormat(_impl->physicalDevice);
+        std::vector<vk::DynamicState> dynamicStates = { vk::DynamicState::eViewport, vk::DynamicState::eScissor };
+        vk::PipelineDynamicStateCreateInfo dynamicState{ .dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()), .pDynamicStates = dynamicStates.data() };
 
         vk::StructureChain<vk::GraphicsPipelineCreateInfo, vk::PipelineRenderingCreateInfo> pipelineCreateInfoChain = {
             {
@@ -1572,7 +1852,7 @@ namespace WillowVox
                 .pDepthStencilState = &depthStencil,
                 .pColorBlendState = &colorBlending,
                 .pDynamicState = &dynamicState,
-                .layout = pipelineLayout,
+                .layout = *static_cast<const vk::PipelineLayout*>(pipelineLayout),
                 .renderPass = nullptr
             },
             {
@@ -1582,21 +1862,16 @@ namespace WillowVox
             }
         };
 
-        vk::Pipeline pipeline = _impl->device.createGraphicsPipeline(nullptr, pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>()).value;
+        *static_cast<vk::Pipeline*>(outPipeline) = _impl->device.createGraphicsPipeline(nullptr, pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>()).value;
 
-        // Cleanup creation resources
-        _impl->device.destroyShaderModule(shaderModule);
-
-        LOG_INFO("Created shader from %s", shaderPath.c_str());
-
-        return new Shader(&_impl->device, &pipelineLayout, &pipeline);
+        _impl->pipelineCount++;
     }
 
-    Mesh* Renderer::CreateMesh(const void* vertices, uint32_t verticesSize, const uint32_t* indices, uint32_t indexCount)
+    Mesh Renderer::CreateMesh(const void* vertices, uint32_t verticesSize, const VertexLayout& vertexLayout, std::span<const uint32_t> indices)
     {
-        if (verticesSize == 0 || indexCount == 0)
+        if (verticesSize == 0 || indices.size() == 0)
         {
-            return new Mesh(this, nullptr, nullptr, nullptr, nullptr, 0);
+            return Mesh(this, nullptr, {}, nullptr, nullptr, nullptr, nullptr, 0);
         }
 
         auto& creationContext = _impl->GetThreadResourceCreationContext();
@@ -1621,14 +1896,14 @@ namespace WillowVox
         vmaDestroyBuffer(_impl->allocator, vertexStagingBufer, vertexStagingBufferAlloc);
 
         // Create index buffer
-        vk::DeviceSize indexBufferSize = sizeof(indices[0]) * indexCount;
+        vk::DeviceSize indexBufferSize = indices.size_bytes();
 
         auto [indexStagingBufer, indexStagingBufferAlloc] =
             CreateBuffer(_impl->allocator, indexBufferSize, vk::BufferUsageFlagBits::eTransferSrc, BufferAccessType::Temporary);
 
         void* indexDataStaging;
         vmaMapMemory(_impl->allocator, indexStagingBufferAlloc, &indexDataStaging);
-        memcpy(indexDataStaging, indices, indexBufferSize);
+        memcpy(indexDataStaging, indices.data(), indexBufferSize);
         vmaUnmapMemory(_impl->allocator, indexStagingBufferAlloc);
         vmaFlushAllocation(_impl->allocator, indexStagingBufferAlloc, 0, indexBufferSize);
 
@@ -1640,41 +1915,199 @@ namespace WillowVox
         vmaDestroyBuffer(_impl->allocator, indexStagingBufer, indexStagingBufferAlloc);
 
         // Create mesh
-        return new Mesh(this, &vertexBuffer, &vertexBufferAlloc, &indexBuffer, &indexBufferAlloc, indexCount);
+        return Mesh(this, &_impl->allocator, vertexLayout, &vertexBuffer, &vertexBufferAlloc, &indexBuffer, &indexBufferAlloc, indices.size());
     }
 
-    void Renderer::DestroyMesh(Mesh* mesh)
+    Texture Renderer::CreateTexture(const void* pixels, uint32_t width, uint32_t height, TextureFormat format, ShaderStage stages)
     {
-        vk::Buffer vertexBuffer = *static_cast<vk::Buffer*>(mesh->GetVertexBuffer());
-        VmaAllocation vertexBufferAlloc = *static_cast<VmaAllocation*>(mesh->GetVertexBufferAlloc());
-        vk::Buffer indexBuffer = *static_cast<vk::Buffer*>(mesh->GetIndexBuffer());
-        VmaAllocation indexBufferAlloc = *static_cast<VmaAllocation*>(mesh->GetIndexBufferAlloc());
+        if (!pixels)
+        {
+            LOG_ERROR("Texture data is nullptr!");
+            throw std::runtime_error("Texture data is nullptr!");
+        }
+        if (width == 0 || height == 0)
+        {
+            LOG_ERROR("Width and height must not be 0!");
+            throw std::runtime_error("Width and height must not be 0!");
+        }
 
-        _impl->deletionQueue.Push(_impl->frameIndex.load(), [allocator = _impl->allocator, 
-            vertexBuffer = vertexBuffer, vertexBufferAlloc = vertexBufferAlloc,
-            indexBuffer = indexBuffer, indexBufferAlloc = indexBufferAlloc] {
-                vmaDestroyBuffer(allocator, vertexBuffer, vertexBufferAlloc);
-                vmaDestroyBuffer(allocator, indexBuffer, indexBufferAlloc);
-                //LOG_INFO("Destroyed mesh");
+        vk::DeviceSize imageSize = width * height;
+        switch (format)
+        {
+        case TextureFormat::RGBA8:
+            imageSize *= 4;
+            break;
+        }
+
+        VmaAllocationInfo resultInfo;
+        auto [stagingBuffer, stagingBufferAlloc] =
+            CreateBuffer(_impl->allocator, imageSize, vk::BufferUsageFlagBits::eTransferSrc, BufferAccessType::Temporary, &resultInfo);
+
+        void* data;
+        vmaMapMemory(_impl->allocator, stagingBufferAlloc, &data);
+        memcpy(data, pixels, imageSize);
+        vmaUnmapMemory(_impl->allocator, stagingBufferAlloc);
+        vmaFlushAllocation(_impl->allocator, stagingBufferAlloc, 0, imageSize);
+
+        vk::Format vkFormat;
+        switch (format)
+        {
+        case TextureFormat::RGBA8:
+            vkFormat = vk::Format::eR8G8B8A8Srgb;
+            break;
+        }
+        auto [image, allocation] = CreateImage(_impl->allocator,
+            width, height,
+            vkFormat,
+            vk::ImageTiling::eOptimal,
+            vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled);
+
+        auto& creationContext = _impl->GetThreadResourceCreationContext();
+        BeginSingleTimeCommands(_impl->device, creationContext);
+        TransitionImageLayout(creationContext.commandBuffer, image, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal);
+
+        vk::BufferImageCopy region{
+            .bufferOffset = 0,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1 },
+            .imageOffset = { 0, 0, 0 },
+            .imageExtent = { width, height, 1 }
+        };
+
+        creationContext.commandBuffer.copyBufferToImage(stagingBuffer, image, vk::ImageLayout::eTransferDstOptimal, region);
+
+        TransitionImageLayout(creationContext.commandBuffer, image, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal);
+        EndSingleTimeCommands(_impl->device, creationContext, _impl->queue, _impl->queueMutex);
+
+        vmaDestroyBuffer(_impl->allocator, stagingBuffer, stagingBufferAlloc);
+
+        vk::ImageView view = CreateImageView(_impl->device, image, vk::Format::eR8G8B8A8Srgb, vk::ImageAspectFlagBits::eColor);
+
+        vk::DescriptorSetLayout setLayout = CreateDescriptorSetLayout(_impl->device, std::vector<ShaderBinding>{
+            { .index = 0, .type = ShaderBindingType::Texture, .stages = stages }
+        });
+
+        vk::DescriptorSetAllocateInfo setAllocInfo{
+            .descriptorPool = _impl->descriptorPool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &setLayout
+        };
+        vk::DescriptorSet set = _impl->device.allocateDescriptorSets(setAllocInfo).front();
+
+        vk::DescriptorImageInfo imageInfo{ .sampler = _impl->textureSampler, .imageView = view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal };
+        vk::WriteDescriptorSet write{
+            .dstSet = set,
+            .dstBinding = 0,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .pImageInfo = &imageInfo
+        };
+        _impl->device.updateDescriptorSets(write, {});
+
+        LOG_INFO("Created texture (%dx%d)", width, height);
+        
+        return Texture(this, &_impl->device, &_impl->allocator, &_impl->descriptorPool, &image, &allocation, &view, &setLayout, &set);
+    }
+
+    Material Renderer::CreateMaterial(const Shader& shader, const MaterialSettings& settings)
+    {
+        auto& layout = shader.GetMaterialLayout();
+        auto* setLayout = static_cast<vk::DescriptorSetLayout*>(shader.GetSetLayout(1));
+
+        vk::DescriptorSet set = nullptr;
+        vk::Buffer buffer = nullptr;
+        VmaAllocation allocation = nullptr;
+        VmaAllocationInfo allocInfo{};
+
+        if (setLayout)
+        {
+            vk::DescriptorSetAllocateInfo setAllocInfo{
+                .descriptorPool = _impl->descriptorPool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = setLayout
+            };
+            set = _impl->device.allocateDescriptorSets(setAllocInfo).front();
+
+            if (layout.values.size > 0)
+            {
+                std::tie(buffer, allocation) = CreateBuffer(_impl->allocator, layout.values.size, vk::BufferUsageFlagBits::eUniformBuffer, BufferAccessType::CpuAccessible, &allocInfo);
+                memset(allocInfo.pMappedData, 0, layout.values.size);
+                vmaFlushAllocation(_impl->allocator, allocation, 0, layout.values.size);
+
+                vk::DescriptorBufferInfo bufferInfo{
+                    .buffer = buffer,
+                    .offset = 0,
+                    .range = layout.values.size
+                };
+                vk::WriteDescriptorSet write{
+                    .dstSet = set,
+                    .dstBinding = layout.values.binding,
+                    .dstArrayElement = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eUniformBuffer,
+                    .pBufferInfo = &bufferInfo
+                };
+                _impl->device.updateDescriptorSets(write, {});
+            }
+        }
+
+        RenderStage stage;
+        if (settings.blend != BlendMode::None)
+            stage = RenderStage::Transparent;
+        else if (settings.cutout)
+            stage = RenderStage::Cutout;
+        else stage = RenderStage::Opaque;
+        return Material(this, &shader, &_impl->device, &_impl->allocator, &_impl->descriptorPool, &_impl->textureSampler, &set, &buffer, &allocation, allocInfo.pMappedData, settings, stage);
+    }
+
+    void Renderer::QueueDeletion(std::function<void()> func)
+    {
+        _impl->deletionQueue.Push(_impl->frameIndex.load(), func);
+    }
+
+    void Renderer::DestroyPipeline(const void* pipeline)
+    {
+        _impl->pipelineCount--;
+        QueueDeletion([device = _impl->device, pipeline = *static_cast<const vk::Pipeline*>(pipeline)] {
+            device.destroyPipeline(pipeline);
         });
     }
 
-    void Renderer::RenderMesh(const Shader& shader, const Mesh& mesh)
+    void Renderer::RenderMesh(const Shader& shader, const MaterialSettings& settings, const Mesh& mesh)
     {
         if (mesh.GetIndexCount() == 0) return;
 
         auto& commandBuffer = _impl->renderCommandBuffers[_impl->frameIndex.load()];
 
-        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *static_cast<vk::Pipeline*>(shader.GetPipeline()));
+        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *static_cast<const vk::Pipeline*>(shader.GetPipeline(settings, mesh.GetLayout())));
 
-        commandBuffer.bindVertexBuffers(0, *static_cast<vk::Buffer*>(mesh.GetVertexBuffer()), {0});
+        commandBuffer.bindVertexBuffers(0, *static_cast<vk::Buffer*>(mesh.GetVertexBuffer()), { 0 });
         commandBuffer.bindIndexBuffer(*static_cast<vk::Buffer*>(mesh.GetIndexBuffer()), 0, vk::IndexType::eUint32);
 
         commandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, static_cast<float>(_impl->swapChainExtent.width), static_cast<float>(_impl->swapChainExtent.height), 0.0f, 1.0f));
         commandBuffer.setScissor(0, vk::Rect2D(vk::Offset2D(0, 0), _impl->swapChainExtent));
 
-        commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *static_cast<vk::PipelineLayout*>(shader.GetPipelineLayout()), 0, _impl->descriptorSets[_impl->frameIndex.load()], nullptr);
         commandBuffer.drawIndexed(mesh.GetIndexCount(), 1, 0, 0, 0);
+    }
+
+    void Renderer::RenderMesh(const Shader& shader, const Mesh& mesh)
+    {
+        RenderMesh(shader, MaterialSettings{}, mesh);
+    }
+
+    void Renderer::RenderMesh(const Material& material, const Mesh& mesh)
+    {
+        const Shader& shader = *material.GetShader();
+        
+        if (material.HasSet())
+        {
+            auto& commandBuffer = _impl->renderCommandBuffers[_impl->frameIndex.load()];
+            commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *static_cast<vk::PipelineLayout*>(shader.GetPipelineLayout()), 1, *static_cast<const vk::DescriptorSet*>(material.GetSet()), nullptr);
+        }
+
+        RenderMesh(shader, material.GetSettings(), mesh);
     }
 
     void Renderer::Stop()
@@ -1683,5 +2116,18 @@ namespace WillowVox
             std::lock_guard<std::mutex> lock(_impl->queueMutex);
             _impl->device.waitIdle();
         }
+    }
+
+    uint32_t Renderer::GetDrawCount(RenderStage stage) const
+    {
+        return _impl->drawCount[(int)stage];
+    }
+
+    uint32_t Renderer::GetDrawCount() const
+    {
+        int total = 0;
+        for (int i = 0; i < renderStageCount; i++)
+            total += _impl->drawCount[i];
+        return total;
     }
 }

@@ -7,6 +7,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_executable(ScuffedMinecraft
     ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/Player.cpp
+
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/debug/DebugUI.cpp
+
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/entities/EntitySpawning.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/entities/Movement.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/entities/PassiveMob.cpp
 
     ${CMAKE_CURRENT_SOURCE_DIR}/src/physics/VoxelRaycast.cpp
 
@@ -40,18 +47,25 @@ find_program(SLANGC_EXECUTABLE slangc HINTS $ENV{VULKAN_SDK}/bin REQUIRED)
 
 set(SHADER_TARGET ScuffedMCShaders)
 set(SHADERS_DIR ${CMAKE_CURRENT_LIST_DIR}/assets/shaders)
-set(SHADER_SOURCES "${CMAKE_CURRENT_LIST_DIR}/shaders/shader.slang")
 set(ENTRY_POINTS -entry vertMain -entry fragMain)
 add_custom_command(OUTPUT ${SHADERS_DIR} COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADERS_DIR})
-add_custom_command(
-    OUTPUT ${SHADERS_DIR}/shader.spv
-    COMMAND ${SLANGC_EXECUTABLE} ${SHADER_SOURCES} -target spirv -profile spirv_1_4 -emit-spirv-directly -fvk-use-entrypoint-name ${ENTRY_POINTS} -o ${SHADERS_DIR}/shader.spv
-    WORKING_DIRECTORY ${SHADERS_DIR}
-    DEPENDS ${SHADERS_DIR} ${SHADER_SOURCES}
-    COMMENT "Compiling Slang Shaders"
-    VERBATIM
-)
-add_custom_target(${SHADER_TARGET} DEPENDS ${SHADERS_DIR}/shader.spv)
+
+set(SHADER_OUTPUTS "")
+foreach(SHADER_NAME chunk_shader entity_shader)
+    set(SHADER_SOURCE ${CMAKE_CURRENT_LIST_DIR}/shaders/${SHADER_NAME}.slang)
+    set(SHADER_OUTPUT ${SHADERS_DIR}/${SHADER_NAME}.spv)
+    add_custom_command(
+        OUTPUT ${SHADER_OUTPUT}
+        COMMAND ${SLANGC_EXECUTABLE} ${SHADER_SOURCE} -target spirv -profile spirv_1_4 -emit-spirv-directly -fvk-use-entrypoint-name ${ENTRY_POINTS} -o ${SHADER_OUTPUT}
+        WORKING_DIRECTORY ${SHADERS_DIR}
+        DEPENDS ${SHADERS_DIR} ${SHADER_SOURCE}
+        COMMENT "Compiling shader: ${SHADER_NAME}.slang"
+        VERBATIM
+    )
+    list(APPEND SHADER_OUTPUTS ${SHADER_OUTPUT})
+endforeach()
+
+add_custom_target(${SHADER_TARGET} DEPENDS ${SHADER_OUTPUTS})
 add_dependencies(ScuffedMinecraft ${SHADER_TARGET})
 
 # Copy assets folder to build folder
